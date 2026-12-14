@@ -10,7 +10,9 @@ Client -> server  {"type": "state", "payload": {
     "arena": {"x": cx, "y": cy, "radius": r},
     "me":     {"x", "y", "ang", "sc", "sp", "score", "parts": [x0, y0, x1, y1, ...]},
     "snakes": [ same shape as "me" ],
-    "foods":  [x0, y0, value0, x1, y1, value1, ...]}}
+    "foods":  [x0, y0, radius0, x1, y1, radius1, ...]}}
+Client -> server  {"type": "constants", "payload": {"nsp1", "nsp2", "nsp3", "mamu", "spangdv",
+    "cst", "default_msl", "mscps", "grd", "flux_grd", "protocol_version"}}  (once per join)
 Server -> client  {"type": "action", "payload": {"angle": radians, "boost": 0 | 1}}
 
 Body parts are listed newest (nearest the head) first.
@@ -26,13 +28,48 @@ import websockets
 
 from slither_gym import mechanics
 from slither_gym.checkpoint import load_policy
+from slither_gym.config import GameConstants
 from slither_gym.env import TURN_OFFSETS
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Snapshot
 
-# Cruise speed tops out at 5.39 + 0.4 * 6 = 7.79 client units; boosting is 14.
-BOOSTING_CLIENT_SPEED = 9.0
 MAX_SNAKES = 48
+
+# The client only sees a food's radius; its score value is decided by the server. The
+# simulator treats value as proportional to area. NOT YET CALIBRATED against the live game.
+FOOD_RADIUS_AT_UNIT_VALUE = 4.5
+
+# Server init values -> GameConstants fields, for spotting a checkpoint trained on other physics.
+SERVER_CONSTANT_FIELDS = {
+    "nsp1": "base_speed", "nsp2": "speed_per_scale", "nsp3": "boost_speed", "mamu": "turn_per_frame",
+    "spangdv": "turn_speed_divisor", "cst": "body_tightening", "default_msl": "segment_spacing",
+    "mscps": "growth_table_segments",
+}
+
+
+def food_value_from_radius(radius: torch.Tensor) -> torch.Tensor:
+    return (radius / FOOD_RADIUS_AT_UNIT_VALUE) ** 2
+
+
+def food_radius_from_value(value: torch.Tensor) -> torch.Tensor:
+    return FOOD_RADIUS_AT_UNIT_VALUE * value.sqrt()
+
+
+def is_boosting(client_speed: float, constants: GameConstants) -> bool:
+    """Boost speed is well above the fastest cruise speed (base + per_scale * 6)."""
+    fastest_cruise = constants.base_speed + constants.speed_per_scale * mechanics.MAX_SCALE
+    return client_speed > (fastest_cruise + constants.boost_speed) / 2
+
+
+def constant_mismatches(server_values: dict, constants: GameConstants) -> list[str]:
+    mismatches = []
+    for server_name, field_name in SERVER_CONSTANT_FIELDS.items():
+        if server_name not in server_values:
+            continue
+        live, trained = float(server_values[server_name]), float(getattr(constants, field_name))
+        if abs(live - trained) > 1e-3 * max(1.0, abs(trained)):
+            mismatches.append(f"--game.{field_name} {live:g}  (checkpoint trained with {trained:g})")
+    return mismatches
 
 
 @dataclass
@@ -41,7 +78,8 @@ class GameAction:
     boost: bool
 
 
-def snapshot_from_payload(payload: dict, max_segments: int, device: torch.device) -> Snapshot:
+def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConstants,
+                          device: torch.device) -> Snapshot:
     """Build a one-world Snapshot from the userscript payload; slot 0 is the player."""
     arena = payload["arena"]
     center = torch.tensor([arena["x"], arena["y"]], dtype=torch.float32)
@@ -70,11 +108,11 @@ def snapshot_from_payload(payload: dict, max_segments: int, device: torch.device
         scale=to_world(scale),
         score=to_world(torch.tensor([float(snake["score"]) for snake in snakes])),
         alive=to_world(torch.ones(count, dtype=torch.bool)),
-        boosting=to_world(torch.tensor([float(snake["sp"]) > BOOSTING_CLIENT_SPEED for snake in snakes])),
+        boosting=to_world(torch.tensor([is_boosting(float(snake["sp"]), constants) for snake in snakes])),
         body_xy=to_world(body_xy),
         body_valid=to_world(body_valid),
         food_xy=to_world(foods[:, :2] - center),
-        food_value=to_world(foods[:, 2]),
+        food_value=to_world(food_value_from_radius(foods[:, 2])),
         food_alive=to_world(food_alive),
         arena_radius=torch.tensor([float(arena["radius"])], device=device),
     )
@@ -93,9 +131,18 @@ class PolicyController:
         self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score)
         self.player_slot = torch.tensor([0], device=device)
 
+    def report_constants(self, server_values: dict) -> None:
+        print(f"server constants: {server_values}", flush=True)
+        mismatches = constant_mismatches(server_values, self.config.game)
+        if mismatches:
+            print("WARNING: the live server's physics differ from this checkpoint's. Retrain with:", flush=True)
+            for line in mismatches:
+                print(f"    {line}", flush=True)
+
     @torch.no_grad()
     def decide(self, payload: dict) -> GameAction:
-        snapshot = snapshot_from_payload(payload, mechanics.TABLE_SEGMENT_LIMIT, self.device)
+        constants = self.config.game
+        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device)
         grid, scalars = self.encoder.encode(snapshot, self.player_slot)
         actions, _, _ = self.policy.act(grid[:, 0], scalars[:, 0], deterministic=self.deterministic)
         turn, boost = actions[0].tolist()
@@ -108,6 +155,8 @@ async def serve(controller: PolicyController, host: str, port: int) -> None:
         try:
             async for message in websocket:
                 data = json.loads(message)
+                if data.get("type") == "constants":
+                    controller.report_constants(data["payload"])
                 if data.get("type") != "state":
                     continue
                 action = controller.decide(data["payload"])

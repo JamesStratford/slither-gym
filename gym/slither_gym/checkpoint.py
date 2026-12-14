@@ -5,7 +5,7 @@ from pathlib import Path
 
 import torch
 
-from slither_gym.config import ArenaConfig, ObservationConfig, PPOConfig, RewardConfig, TrainConfig
+from slither_gym.config import ArenaConfig, GameConstants, ObservationConfig, PPOConfig, RewardConfig, TrainConfig
 from slither_gym.network import ActorCritic
 
 
@@ -14,6 +14,7 @@ def config_from_dict(data: dict) -> TrainConfig:
         return {key: tuple(value) if isinstance(value, list) else value for key, value in section.items()}
 
     return TrainConfig(
+        game=GameConstants(**tuples(data.get("game", {}))),
         arena=ArenaConfig(**tuples(data["arena"])),
         observation=ObservationConfig(**tuples(data["observation"])),
         reward=RewardConfig(**tuples(data["reward"])),

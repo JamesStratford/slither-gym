@@ -4,17 +4,38 @@ from dataclasses import dataclass, field
 
 
 @dataclass
+class GameConstants:
+    """Movement constants the game server sends when you join (init packet).
+
+    Defaults are the fallbacks in the current browser client. The live server may send
+    different values: the userscript reports them on connect and the bridge prints them,
+    so they can be copied here (e.g. --game.base_speed 5.39).
+    """
+
+    base_speed: float = 4.25  # nsp1: cruise speed = base + per_scale * scale (client units / 4 per frame)
+    speed_per_scale: float = 0.5  # nsp2
+    boost_speed: float = 12.0  # nsp3
+    turn_per_frame: float = 0.033  # mamu: rad per 8 ms frame before size/speed factors
+    turn_speed_divisor: float = 4.8  # spangdv: snakes slower than this turn proportionally slower
+    body_tightening: float = 0.43  # cst: pull of each body point toward its newer neighbour per new point
+    segment_spacing: float = 42.0  # msl: distance between consecutive new body points
+    growth_table_segments: int = 411  # mscps: segment count where growth tables flatten out
+    steering_resolution: int = 251  # the client sends the wanted heading as one of this many directions
+
+
+@dataclass
 class ArenaConfig:
     num_worlds: int = 128
     snakes_per_world: int = 16
-    learner_snakes_per_world: int = 10
+    learner_snakes_per_world: int = 8
     opponent_snakes_per_world: int = 3
-    # Remaining slots are heuristic bots.
+    # Remaining slots are scripted bots, each given a random strategy when it spawns.
+    # Weights for forager, cautious, scavenger, hunter, encircler, wanderer (see bots.py).
+    bot_strategy_weights: tuple[float, float, float, float, float, float] = (0.25, 0.15, 0.15, 0.2, 0.1, 0.15)
 
-    # Body ring buffer length. The real game caps at 411 segments; a lower cap saves compute
-    # and only matters for very long snakes.
+    # Body ring buffer length. Real snakes cap out at growth_table_segments (411); a lower cap
+    # saves compute and only matters for very long snakes.
     max_segments: int = 300
-    segment_spacing: float = 42.0
 
     arena_radius_range: tuple[float, float] = (2500.0, 4500.0)
 
@@ -23,6 +44,7 @@ class ArenaConfig:
 
     natural_food_slots: int = 1200
     dynamic_food_slots: int = 2048
+    # Food values are server-side and not yet measured; the client only sees a food radius.
     natural_food_value_range: tuple[float, float] = (1.0, 3.0)
     natural_food_respawn_prob: float = 0.02  # per empty slot per decision
     dynamic_food_lifetime_s: float = 40.0
@@ -51,8 +73,12 @@ class ArenaConfig:
 @dataclass
 class ObservationConfig:
     grid_size: int = 64
-    view_radius: float = 1200.0
-    body_interpolation: int = 2  # draw this many points per body segment so thin bodies are contiguous
+    view_radius: float = 1000.0  # at the smallest size
+    # Widen the view as the snake grows, like the game client's camera zoom (up to ~1.7x).
+    zoom_with_size: bool = True
+    # Points drawn per body gap. Tightened bodies settle ~24 units apart, under the smallest
+    # cell (31 units at grid 64 / radius 1000), so 1 already draws them contiguous.
+    body_interpolation: int = 1
 
 
 @dataclass
@@ -90,6 +116,7 @@ class PPOConfig:
 
 @dataclass
 class TrainConfig:
+    game: GameConstants = field(default_factory=GameConstants)
     arena: ArenaConfig = field(default_factory=ArenaConfig)
     observation: ObservationConfig = field(default_factory=ObservationConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)

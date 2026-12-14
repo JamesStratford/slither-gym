@@ -1,7 +1,7 @@
 import torch
 
-from slither_gym.bridge import snapshot_from_payload
-from slither_gym.config import ObservationConfig
+from slither_gym.bridge import constant_mismatches, food_radius_from_value, snapshot_from_payload
+from slither_gym.config import GameConstants, ObservationConfig
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Arena
 
@@ -21,13 +21,14 @@ def payload_from_arena(arena: Arena, world: int = 0) -> dict:
             "y": snapshot.head_xy[world, slot, 1].item() + GAME_CENTER,
             "ang": snapshot.heading[world, slot].item(),
             "sc": snapshot.scale[world, slot].item(),
-            "sp": 14.0 if snapshot.boosting[world, slot] else 6.0,
+            "sp": arena.game.boost_speed if snapshot.boosting[world, slot] else arena.game.base_speed,
             "score": snapshot.score[world, slot].item(),
             "parts": parts.flatten().tolist(),
         }
 
     alive_food = snapshot.food_alive[world]
-    foods = torch.cat((snapshot.food_xy[world][alive_food] + GAME_CENTER, snapshot.food_value[world][alive_food, None]), 1)
+    radius = food_radius_from_value(snapshot.food_value[world][alive_food, None])
+    foods = torch.cat((snapshot.food_xy[world][alive_food] + GAME_CENTER, radius), 1)
     return {
         "arena": {"x": GAME_CENTER, "y": GAME_CENTER, "radius": snapshot.arena_radius[world].item()},
         "me": snake(0),
@@ -45,7 +46,7 @@ def test_bridge_observation_matches_simulator_observation():
     player = torch.tensor([0])
 
     sim_grid, sim_scalars = encoder.encode(arena.snapshot(), player)
-    bridge_snapshot = snapshot_from_payload(payload_from_arena(arena), arena.num_segments, torch.device("cpu"))
+    bridge_snapshot = snapshot_from_payload(payload_from_arena(arena), arena.num_segments, arena.game, torch.device("cpu"))
     bridge_grid, bridge_scalars = encoder.encode(bridge_snapshot, player)
 
     assert sim_grid[0].sum() > 0
@@ -53,3 +54,11 @@ def test_bridge_observation_matches_simulator_observation():
     mismatched_cells = (sim_grid[0].int() - bridge_grid[0].int()).abs().gt(2).float().mean()
     assert mismatched_cells < 0.002
     assert torch.allclose(sim_scalars[0], bridge_scalars[0], atol=1e-3)
+
+
+def test_constant_mismatches_name_the_flags_to_retrain_with():
+    trained = GameConstants()
+    live = {"nsp1": 5.39, "nsp2": trained.speed_per_scale, "cst": trained.body_tightening, "grd": 21600}
+    mismatches = constant_mismatches(live, trained)
+    assert len(mismatches) == 1
+    assert mismatches[0].startswith("--game.base_speed 5.39")

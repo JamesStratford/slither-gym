@@ -14,9 +14,10 @@ import math
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from slither_gym import mechanics
-from slither_gym.config import ArenaConfig
+from slither_gym.config import ArenaConfig, GameConstants
 
 BORDER = -1
 NOT_KILLED = -2
@@ -51,10 +52,12 @@ class DecisionEvents:
 
 
 class Arena:
-    def __init__(self, config: ArenaConfig, device: torch.device | str = "cpu", compile: bool = False):
+    def __init__(self, config: ArenaConfig, game: GameConstants | None = None,
+                 device: torch.device | str = "cpu", compile: bool = False):
         self.config = config
+        self.game = game or GameConstants()
         self.device = torch.device(device)
-        self.growth = mechanics.GrowthModel(config.max_segments, self.device)
+        self.mechanics = mechanics.Mechanics(self.game, config.max_segments, self.device)
 
         worlds, snakes, segments = config.num_worlds, config.snakes_per_world, config.max_segments
         self.num_worlds, self.num_snakes, self.num_segments = worlds, snakes, segments
@@ -86,6 +89,7 @@ class Arena:
         self._snake_ids = torch.arange(snakes, device=self.device)
         self._segment_ids = torch.arange(segments, device=self.device)
         self._obstacle_owner = torch.cat((self._snake_ids.repeat_interleave(segments), self._snake_ids))
+        self._tightening_ramp = _tightening_ramp(segments, self.device)
 
         self._substep = torch.compile(self._substep_eager) if compile else self._substep_eager
 
@@ -93,7 +97,7 @@ class Arena:
 
     @property
     def segment_count(self) -> torch.Tensor:
-        return self.growth.segment_count(self.score)
+        return self.mechanics.segment_count(self.score)
 
     @property
     def scale(self) -> torch.Tensor:
@@ -102,6 +106,11 @@ class Arena:
     @property
     def radius(self) -> torch.Tensor:
         return mechanics.body_radius(self.scale)
+
+    @property
+    def settled_spacing(self) -> float:
+        """Spacing deep body points converge to once tightening balances new points."""
+        return self.game.segment_spacing * (1.0 - self.game.body_tightening)
 
     def body_points(self) -> tuple[torch.Tensor, torch.Tensor]:
         """Body points ordered newest-first: (B, S, L, 2) and a validity mask (B, S, L)."""
@@ -137,7 +146,7 @@ class Arena:
     def respawn(self, mask: torch.Tensor) -> None:
         """Respawn snakes selected by `mask` (B, S) at clear spots, coiled up."""
         score = torch.where(mask, self._sample_spawn_score(), self.score)
-        segments = self.growth.segment_count(score)
+        segments = self.mechanics.segment_count(score)
         radius = mechanics.body_radius(mechanics.body_scale(segments))
 
         coil = self._coil_offsets(segments, radius)  # (B, S, L, 2) newest-first
@@ -170,7 +179,7 @@ class Arena:
 
     def _coil_offsets(self, segments: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
         """Archimedean spiral so long spawned snakes don't become arena-spanning walls."""
-        spacing = self.config.segment_spacing
+        spacing = self.settled_spacing
         pitch = ((2.0 * radius + 30.0) / (2.0 * math.pi))[..., None]  # radial growth per radian
         inner_radius = (2.0 * radius + 40.0)[..., None]
         arc = ((segments[..., None] - 1 - self._segment_ids).clamp_min(0) * spacing).float()
@@ -197,6 +206,7 @@ class Arena:
 
     def step(self, target_heading: torch.Tensor, boost: torch.Tensor) -> DecisionEvents:
         """Advance one agent decision (several physics substeps)."""
+        target_heading = self.mechanics.quantize_heading(target_heading)
         self.target_heading = torch.where(self.alive, target_heading, self.heading)
         alive_at_start = self.alive.clone()
         score_before = self.score.clone()
@@ -231,21 +241,23 @@ class Arena:
     def _move(self, boost_request: torch.Tensor) -> None:
         dt = self.config.physics_dt
         scale = self.scale
-        max_turn = mechanics.turn_rate(scale) * dt
+        self.boosting = boost_request & self.alive & (self.score >= self.config.boost_min_score)
+        speed = torch.where(self.boosting, self.mechanics.boost_speed, self.mechanics.cruise_speed(scale))
+        speed = speed * self.alive
+
+        max_turn = self.mechanics.turn_rate(scale, speed) * dt
         turn = mechanics.wrap_angle(self.target_heading - self.heading)
         turn = torch.maximum(torch.minimum(turn, max_turn), -max_turn)
         self.heading = mechanics.wrap_angle(self.heading + turn * self.alive)
 
-        self.boosting = boost_request & self.alive & (self.score >= self.config.boost_min_score)
-        speed = torch.where(self.boosting, mechanics.BOOST_SPEED_UNITS, mechanics.cruise_speed(scale)) * self.alive
         direction = torch.stack((torch.cos(self.heading), torch.sin(self.heading)), dim=-1)
         self.head_xy = self.head_xy + direction * (speed * dt)[..., None]
         self._extend_trail(direction, speed * dt)
 
     def _extend_trail(self, direction: torch.Tensor, distance: torch.Tensor) -> None:
-        spacing = self.config.segment_spacing
+        spacing = self.game.segment_spacing
         self.distance_since_point = self.distance_since_point + distance
-        max_new_points = math.ceil(mechanics.BOOST_SPEED_UNITS * self.config.physics_dt / spacing)
+        max_new_points = math.ceil(self.mechanics.boost_speed * self.config.physics_dt / spacing)
         for _ in range(max_new_points):
             needs_point = self.distance_since_point >= spacing
             overshoot = self.distance_since_point - spacing
@@ -257,6 +269,33 @@ class Arena:
             self.trail = self.trail.scatter(2, index, written[:, :, None, :])
             self.newest_point = torch.where(needs_point, next_index, self.newest_point)
             self.distance_since_point = self.distance_since_point - spacing * needs_point
+            self._tighten_bodies(needs_point)
+
+    def _tighten_bodies(self, mask: torch.Tensor) -> None:
+        """The game's body tightening, run whenever a snake gains a new body point.
+
+        Walking from the head toward the tail, each point (from the fourth newest on) moves
+        toward its already-moved newer neighbour by a fraction w: p'[a] = (1-w) p[a] + w p'[a-1].
+        This sequential recurrence is evaluated as a parallel prefix scan of affine maps.
+        """
+        if self.game.body_tightening == 0:
+            return
+        points, _ = self.body_points()
+        weight = (self.game.body_tightening * self._tightening_ramp)[:, None]  # (L, 1)
+        # Point a's map is p'[a] = factor[a] * p'[a-1] + offset[a]; composing maps along the
+        # body leaves offset[a] = p'[a] because the newest point's factor is 0.
+        factor = torch.broadcast_to(weight, points.shape).clone()
+        offset = (1.0 - weight) * points
+        shift = 1
+        while shift < self.num_segments:
+            earlier_factor = F.pad(factor[:, :, :-shift], (0, 0, shift, 0), value=1.0)
+            earlier_offset = F.pad(offset[:, :, :-shift], (0, 0, shift, 0), value=0.0)
+            offset = factor * earlier_offset + offset
+            factor = factor * earlier_factor
+            shift *= 2
+        tightened = torch.where(mask[..., None, None], offset, points)
+        ring_index = torch.remainder(self.newest_point[..., None] - self._segment_ids, self.num_segments)
+        self.trail = self.trail.scatter(2, ring_index[..., None].expand(-1, -1, -1, 2), tightened)
 
     def _pay_boost_cost(self, body_xy: torch.Tensor) -> None:
         dt = self.config.physics_dt
@@ -349,6 +388,13 @@ class Arena:
 
     def _uniform(self, *shape: int) -> torch.Tensor:
         return torch.rand(shape, device=self.device)
+
+
+def _tightening_ramp(segments: int, device) -> torch.Tensor:
+    """Share of the full tightening pull by body point age (0 = newest): none for the three
+    newest points, then ramping up over the next four."""
+    age = torch.arange(segments, device=device, dtype=torch.float32)
+    return ((age - 2.0) / 4.0).clamp(0.0, 1.0)
 
 
 def _count_kills(killer: torch.Tensor, died: torch.Tensor) -> torch.Tensor:

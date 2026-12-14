@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import torch
 
 from slither_gym import bots
-from slither_gym.config import ArenaConfig, ObservationConfig, RewardConfig
+from slither_gym.config import TrainConfig
 from slither_gym.observation import NUM_CHANNELS, NUM_SCALARS, ObservationEncoder
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
@@ -56,15 +56,15 @@ ROLE_NAMES = ("learner", "opponent", "bot", "border")
 
 
 class SelfPlayArena:
-    def __init__(self, arena_config: ArenaConfig, observation_config: ObservationConfig,
-                 reward_config: RewardConfig, device: torch.device | str = "cpu", compile: bool = False):
+    def __init__(self, config: TrainConfig, device: torch.device | str = "cpu", compile: bool = False):
+        arena_config = config.arena
         if arena_config.bot_snakes_per_world < 0:
             raise ValueError("learner + opponent snakes exceed snakes_per_world")
         self.config = arena_config
-        self.reward_config = reward_config
+        self.reward_config = config.reward
         self.device = torch.device(device)
-        self.arena = Arena(arena_config, self.device, compile=compile)
-        self.encoder = ObservationEncoder(observation_config, arena_config.boost_min_score, compile=compile)
+        self.arena = Arena(arena_config, config.game, self.device, compile=compile)
+        self.encoder = ObservationEncoder(config.observation, arena_config.boost_min_score, compile=compile)
 
         learners, opponents = arena_config.learner_snakes_per_world, arena_config.opponent_snakes_per_world
         self.num_learners, self.num_opponents = learners, opponents
@@ -75,6 +75,10 @@ class SelfPlayArena:
         )
         self.turn_offsets = torch.tensor(TURN_OFFSETS, device=self.device)
         self._bot_actions = torch.compile(bots.heuristic_actions) if compile else bots.heuristic_actions
+        self._strategy_weights = torch.tensor(arena_config.bot_strategy_weights, device=self.device)
+        self.bot_personality = bots.BotPersonality.sample(
+            (arena_config.num_worlds, self.bot_slots.numel()), self._strategy_weights
+        )
 
         shape = (arena_config.num_worlds, learners + opponents)
         self.previous_actions = torch.zeros(*shape, 2, dtype=torch.long, device=self.device)
@@ -134,7 +138,9 @@ class SelfPlayArena:
         target[:, policy] = heading[:, policy] + self.turn_offsets[policy_actions[..., 0]]
         boost[:, policy] = policy_actions[..., 1] == 1
         if self.bot_slots.numel():
-            bot_target, bot_boost = self._bot_actions(self.arena.snapshot(), self.bot_slots)
+            bot_target, bot_boost, self.bot_personality = self._bot_actions(
+                self.arena.snapshot(), self.bot_slots, self.bot_personality
+            )
             target[:, self.bot_slots] = bot_target
             boost[:, self.bot_slots] = bot_boost
         return target, boost
@@ -174,3 +180,5 @@ class SelfPlayArena:
         policy_died = died[:, : self.policy_slots.numel()]
         self.previous_actions[..., 0].masked_fill_(policy_died, STRAIGHT_ACTION)
         self.previous_actions[..., 1].masked_fill_(policy_died, 0)
+        bot_died = died[:, self.policy_slots.numel():]
+        self.bot_personality = self.bot_personality.resampled_where(bot_died, self._strategy_weights)

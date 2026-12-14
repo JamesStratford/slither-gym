@@ -10,21 +10,25 @@
 // ==/UserScript==
 
 // Payload format is documented in gym/slither_gym/bridge.py. Field names below (slither,
-// slithers, foods, pts/gptz, sc, sp, fpsls, fmlts, grd) are the game client's globals and may
-// change between client versions.
+// slithers, foods, pts, sc, sp, fpsls, fmlts, grd, flux_grd, nsp1...) are the game client's
+// globals and may change between client versions.
 
 const BRIDGE_URL = 'ws://127.0.0.1:10043';
 const FRAMES_PER_DECISION = 8;   // the simulator decides 7.5 times per second
-const VIEW_DISTANCE = 1800;      // only send objects the policy could see (view radius 1200 + margin)
+const VIEW_DISTANCE = 2500;      // covers the policy's view at its widest zoom (1700 radius, corners)
 const STEER_DISTANCE = 300;      // virtual mouse distance from the head, in screen pixels
 const AUTO_RESPAWN_MS = 3000;
 const DEFAULT_ARENA_RADIUS = 21600;
+const SERVER_CONSTANTS = ['nsp1', 'nsp2', 'nsp3', 'mamu', 'spangdv', 'cst', 'default_msl', 'mscps', 'grd', 'flux_grd', 'protocol_version'];
+
+const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
 let socket = null;
 let awaitingReply = false;
 let frame = 0;
 let targetAngle = null;
 let boost = false;
+let constantsSent = false;
 
 const connectBridge = () => {
     socket = new WebSocket(BRIDGE_URL);
@@ -52,7 +56,7 @@ const scoreOf = (snake) => {
 };
 
 const bodyPoints = (snake) => {
-    const points = snake.gptz || snake.pts || [];
+    const points = snake.pts || [];  // physical body points, oldest first (gptz is render-only)
     const flat = [];
     // Newest (closest to the head) first, skipping parts that are fading out.
     for (let i = points.length - 1; i >= 0; i--) {
@@ -73,7 +77,7 @@ const visibleFoods = (me) => {
     for (let i = 0; i < foods.length; i++) {
         const food = foods[i];
         if (food && distanceSquared(food.xx, food.yy, me.xx, me.yy) < limit) {
-            flat.push(food.xx, food.yy, food.gr ?? food.sz ?? 1);
+            flat.push(food.xx, food.yy, food.sz);
         }
     }
     return flat;
@@ -87,13 +91,26 @@ const visibleSnakes = (me) => {
         .map(describeSnake);
 };
 
+// The play area is a circle centred on (grd, grd); flux_grd is its current border radius.
 const arenaDescription = () => {
-    const radius = typeof grd !== 'undefined' ? grd : DEFAULT_ARENA_RADIUS;
-    return { x: radius, y: radius, radius };
+    const center = typeof grd !== 'undefined' ? grd : DEFAULT_ARENA_RADIUS;
+    const radius = typeof flux_grd !== 'undefined' && flux_grd ? flux_grd : center * 0.98;
+    return { x: center, y: center, radius };
+};
+
+// Physics constants the server sent when we joined; the bridge checks them against the checkpoint.
+const sendConstants = () => {
+    const values = {};
+    for (const name of SERVER_CONSTANTS) {
+        if (typeof pageWindow[name] !== 'undefined') values[name] = pageWindow[name];
+    }
+    socket.send(JSON.stringify({ type: 'constants', payload: values }));
+    constantsSent = true;
 };
 
 const sendState = () => {
     if (!socket || socket.readyState !== WebSocket.OPEN || awaitingReply) return;
+    if (!constantsSent) sendConstants();
     awaitingReply = true;
     socket.send(JSON.stringify({
         type: 'state',
@@ -118,6 +135,7 @@ const scheduleRespawn = () => {
     if (respawnScheduled || typeof connect !== 'function') return;
     respawnScheduled = true;
     targetAngle = null;
+    constantsSent = false;
     setTimeout(() => { respawnScheduled = false; connect(); }, AUTO_RESPAWN_MS);
 };
 

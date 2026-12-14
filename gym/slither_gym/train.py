@@ -137,7 +137,7 @@ class PPOTrainer:
         self.run_dir = run_dir
         self.device = device
 
-        self.env = SelfPlayArena(config.arena, config.observation, config.reward, device, compile=compile_env)
+        self.env = SelfPlayArena(config, device, compile=compile_env)
         self.learners_per_world = config.arena.learner_snakes_per_world
         self.num_agents = config.arena.num_worlds * self.learners_per_world
 

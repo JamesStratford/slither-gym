@@ -38,7 +38,7 @@ def place_snake(arena: Arena, world: int, slot: int, head_xy, heading: float, sc
     direction = torch.tensor([math.cos(heading), math.sin(heading)])
     head = torch.tensor(head_xy, dtype=torch.float32)
     age = torch.arange(arena.num_segments, dtype=torch.float32)
-    points = head - direction * age[:, None] * arena.config.segment_spacing
+    points = head - direction * age[:, None] * arena.game.segment_spacing
     ring_index = torch.remainder(-torch.arange(arena.num_segments), arena.num_segments)
     arena.trail[world, slot, ring_index] = points
     arena.newest_point[world, slot] = 0

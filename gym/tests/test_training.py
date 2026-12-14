@@ -3,8 +3,9 @@ from dataclasses import replace
 import torch
 
 from slither_gym.checkpoint import load_policy
-from slither_gym.config import ObservationConfig, PPOConfig, RewardConfig, TrainConfig
+from slither_gym.config import ObservationConfig, PPOConfig, TrainConfig
 from slither_gym.env import NUM_TURNS, SelfPlayArena
+from slither_gym.sim import DecisionEvents
 from slither_gym.train import PPOTrainer
 
 from conftest import small_arena_config
@@ -14,7 +15,6 @@ def tiny_config() -> TrainConfig:
     return TrainConfig(
         arena=small_arena_config(snakes_per_world=4, learner_snakes_per_world=2, opponent_snakes_per_world=1),
         observation=ObservationConfig(grid_size=32),
-        reward=RewardConfig(),
         ppo=PPOConfig(total_steps=4 * 8 * 4, rollout_length=8, epochs=2, minibatch_size=16,
                       snapshot_interval=1, opponent_refresh_interval=1, checkpoint_interval=2),
     )
@@ -22,7 +22,7 @@ def tiny_config() -> TrainConfig:
 
 def test_env_step_shapes_and_episode_stats():
     config = tiny_config()
-    env = SelfPlayArena(config.arena, config.observation, config.reward)
+    env = SelfPlayArena(config)
     observation = env.reset()
     worlds, policy_slots = config.arena.num_worlds, 3
     assert observation.grid.shape == (worlds, policy_slots, 6, 32, 32)
@@ -38,9 +38,8 @@ def test_env_step_shapes_and_episode_stats():
 
 def test_death_is_penalised_more_for_bigger_snakes():
     config = tiny_config()
-    env = SelfPlayArena(config.arena, config.observation, config.reward)
+    env = SelfPlayArena(config)
     env.reset()
-    from slither_gym.sim import DecisionEvents
     died = torch.ones_like(env.arena.alive)
     zeros = torch.zeros_like(env.arena.score)
 
@@ -63,7 +62,7 @@ def test_ppo_trains_saves_and_reloads(tmp_path):
     checkpoint = tmp_path / "checkpoints" / "latest.pt"
     policy, config = load_policy(checkpoint, "cpu")
     assert config == tiny_config()
-    observation = SelfPlayArena(config.arena, config.observation, config.reward).reset().flatten()
+    observation = SelfPlayArena(config).reset().flatten()
     actions, _, _ = policy.act(observation.grid, observation.scalars)
     assert actions.shape == (observation.grid.shape[0], 2)
 
@@ -83,7 +82,7 @@ def test_resume_continues_from_saved_update(tmp_path):
 def test_episode_stats_survive_respawn():
     config = tiny_config()
     cramped = replace(config.arena, arena_radius_range=(700.0, 700.0))
-    env = SelfPlayArena(cramped, config.observation, config.reward)
+    env = SelfPlayArena(replace(config, arena=cramped))
     env.reset()
     lengths = []
     for _ in range(300):

@@ -13,6 +13,7 @@ from dataclasses import replace
 import pygame
 import torch
 
+from slither_gym.bots import STRATEGY_NAMES
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import TrainConfig
 from slither_gym.env import SelfPlayArena
@@ -22,7 +23,8 @@ from slither_gym.sim import Snapshot
 WORLD_VIEW_SIZE = 800
 PANEL_WIDTH = 420
 CHANNEL_NAMES = ("food", "other bodies", "other heads", "relative size", "own body", "outside")
-ROLE_COLORS = ((90, 220, 120), (90, 150, 255), (240, 160, 60))
+LEARNER_COLOR, OPPONENT_COLOR = (90, 220, 120), (90, 150, 255)
+STRATEGY_COLORS = ((240, 160, 60), (200, 200, 90), (230, 110, 200), (235, 70, 70), (170, 110, 240), (140, 140, 140))
 FOLLOWED_COLOR = (255, 255, 255)
 BACKGROUND = (18, 20, 26)
 
@@ -60,7 +62,7 @@ class Viewer:
             if event.type != pygame.KEYDOWN:
                 continue
             if event.key == pygame.K_TAB:
-                self.followed = (self.followed + 1) % self.env.policy_slots.numel() if self.policy else 0
+                self.followed = (self.followed + 1) % self.env.config.snakes_per_world
             elif event.key == pygame.K_SPACE:
                 self.paused = not self.paused
             elif event.key in (pygame.K_PLUS, pygame.K_EQUALS, pygame.K_KP_PLUS):
@@ -90,7 +92,7 @@ class Viewer:
         self.screen.fill(BACKGROUND)
         camera = snapshot.head_xy[0, self.followed].cpu()
         self._draw_world(snapshot, camera)
-        if self.env.policy_slots.numel():
+        if self.followed < self.env.policy_slots.numel():
             self._draw_observation(observation)
         self._draw_text(snapshot)
         pygame.display.flip()
@@ -110,13 +112,17 @@ class Viewer:
             if alive and 0 <= x < WORLD_VIEW_SIZE and 0 <= y < WORLD_VIEW_SIZE:
                 pygame.draw.circle(self.screen, (200, 200, 120), (x, y), 1.5 + min(value, 10.0) * 0.4)
 
-        roles = self.env.role_of_slot.tolist()
-        for slot in range(snapshot.head_xy.shape[1]):
+        for slot, color in enumerate(self._slot_colors()):
             if snapshot.alive[0, slot]:
-                self._draw_snake(snapshot, slot, roles[slot], camera, scale)
+                self._draw_snake(snapshot, slot, color, camera, scale)
 
-    def _draw_snake(self, snapshot: Snapshot, slot: int, role: int, camera, scale: float) -> None:
-        color = FOLLOWED_COLOR if slot == self.followed else ROLE_COLORS[role]
+    def _slot_colors(self) -> list[tuple[int, int, int]]:
+        policy_colors = [LEARNER_COLOR] * self.env.num_learners + [OPPONENT_COLOR] * self.env.num_opponents
+        bot_colors = [STRATEGY_COLORS[strategy] for strategy in self.env.bot_personality.strategy[0].tolist()]
+        return policy_colors + bot_colors
+
+    def _draw_snake(self, snapshot: Snapshot, slot: int, color, camera, scale: float) -> None:
+        color = FOLLOWED_COLOR if slot == self.followed else color
         body = snapshot.body_xy[0, slot][snapshot.body_valid[0, slot]].cpu()
         points = self._to_screen(body, camera).tolist()
         width = max(1.0, snapshot.radius[0, slot].item() * scale)
@@ -148,10 +154,15 @@ class Viewer:
             f"following slot {self.followed}  score {score:.0f}",
             f"{self.decisions_per_second:.1f} decisions/s  {'PAUSED' if self.paused else ''}",
             f"policy: {'deterministic' if self.deterministic else 'sampled'}" if self.policy else "bots only",
-            "green learner  blue opponent  orange bot",
+            "green learner  blue opponent",
         ]
         for index, line in enumerate(lines):
             self.screen.blit(self.font.render(line, True, (230, 230, 230)), (WORLD_VIEW_SIZE + 10, 10 + 22 * index))
+        x = WORLD_VIEW_SIZE + 10
+        for name, color in zip(STRATEGY_NAMES, STRATEGY_COLORS):
+            label = self.font.render(name, True, color)
+            self.screen.blit(label, (x, 10 + 22 * len(lines)))
+            x += label.get_width() + 8
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -170,7 +181,7 @@ def main(argv: list[str] | None = None) -> None:
     arena = replace(config.arena, num_worlds=1, sticky_action_prob=0.0)
     if policy is None:
         arena = replace(arena, learner_snakes_per_world=0, opponent_snakes_per_world=0)
-    env = SelfPlayArena(arena, config.observation, config.reward, device)
+    env = SelfPlayArena(replace(config, arena=arena), device)
     real_time = 1.0 / (arena.physics_dt * arena.substeps_per_decision)
     Viewer(env, policy, device, real_time * args.speed).run()
 

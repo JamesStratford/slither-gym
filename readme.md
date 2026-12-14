@@ -13,22 +13,29 @@ of noisy samples. The simulator in `gym/slither_gym/sim.py` steps hundreds of ar
 (16 snakes each) at once on the GPU. That gives orders of magnitude more data than the
 live game, and the rules are exact, so rewards and deaths are known rather than inferred.
 
-The simulator follows the game's movement and growth rules, using constants from the
-browser client:
+The simulator follows the movement and growth rules in the game's browser client. The
+speed, turn and body constants are sent by the server when you join, so they live in
+`GameConstants` (`--game.*` flags) with the current client's fallbacks as defaults:
 
-| Mechanic | Model |
-| --- | --- |
-| Speed | cruise `(5.39 + 0.4·scale)/4` units per 8 ms frame, boost `14/4` |
-| Turning | `0.033` rad per frame × `0.13 + 0.87·((7 − scale)/6)²`: big snakes turn slowly |
-| Growth | client `fmlts`/`fpsls` tables map score to segment count (score 10 = 2 segments, cap 411) |
-| Size | `scale = min(6, 1 + (segments − 2)/106)`, body radius `14.5·scale` |
-| Body | trail of points every 42 units along the head's path |
-| Boost | needs score ≥ 20, costs score over time, drops it as food behind the tail |
-| Death | head touches another body or leaves the circular arena; the body becomes food |
+| Mechanic | Model | Source |
+| --- | --- | --- |
+| Speed | cruise `(nsp1 + nsp2·scale)/4` units per 8 ms frame, boost `nsp3/4` (defaults 4.25, 0.5, 12) | client |
+| Turning | `mamu`·`(0.13 + 0.87·((7 − scale)/6)²)`·`min(1, speed/spangdv)` rad per frame toward the wanted heading | client |
+| Steering | wanted heading quantised to 251 directions, as the client sends it | client |
+| Growth | `fmlts`/`fpsls` tables map score to segments (score 10 = 2 segments, flat past `mscps` = 411) | client |
+| Size | `scale = min(6, 1 + (segments − 2)/106)`, body width `29·scale` | client |
+| Body | a new point every `msl` = 42 units; each new point pulls older points toward their newer neighbour by `cst` = 0.43 (ramping in over the 4th–7th newest), so bodies tighten and cut corners, settling ~24 units apart | client |
+| View | widens as the snake grows, following the client camera zoom (`gsc`), up to ~1.7× | client |
+| Arena | circle centred on `(grd, grd)` with border `flux_grd`; randomised radius in training | client + approximation |
+| Collisions | head touching another body (radii × 0.85) or leaving the arena | approximation (server-side) |
+| Boost cost, food values, death food | boost needs score ≥ 20 and drains score as food behind the tail; a dead snake leaves half its score as food | approximation (server-side) |
 
-The server is authoritative and closed, so collision radii, boost cost and food values are
-approximations (see `config.py`). Arena size, spawn sizes and sticky actions are
-randomised so the policy doesn't overfit to one exact setting.
+Rows marked server-side aren't in the client at all, so they're estimates until measured
+from recorded play. Arena size, spawn sizes and sticky actions are randomised so the
+policy doesn't overfit to one setting.
+
+When the userscript joins a game it reports the server's live constants. If they differ
+from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 
 ## Environment
 
@@ -42,7 +49,18 @@ randomised so the policy doesn't overfit to one exact setting.
 - **Reward**: `0.01 × Δscore` (boosting costs score) `+ 0.5` per kill, minus
   `1 + 0.5·ln(score/10)` on death, so losing a big snake hurts more.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
-  policies from a snapshot pool) and scripted bots that chase food and dodge bodies.
+  policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
+  it spawns: a strategy plus randomised caution and boldness. Strategies
+  (`--arena.bot_strategy_weights`):
+  - **forager**: eats the best food nearby
+  - **cautious**: looks further ahead, keeps away from bigger heads, never boosts
+  - **scavenger**: races for high-value food such as death remains
+  - **hunter**: cuts in front of similar-sized or smaller snakes, boosting in
+  - **encircler**: a big snake that circles a much smaller one
+  - **wanderer**: random drift with occasional boosts
+
+  All of them dodge bodies and predicted head positions ahead of them, and turn back
+  from the border.
 
 ## Training
 
@@ -76,7 +94,7 @@ uv run tensorboard --logdir runs
 
 # Watch a checkpoint play in the simulator, with the agent's observation channels
 uv run slither-watch --checkpoint runs/first/checkpoints/latest.pt
-uv run slither-watch     # scripted bots only
+uv run slither-watch     # scripted bots only (TAB cycles snakes; bots are coloured by strategy)
 
 # Play the real game: start the bridge, then load client/script.js in Tampermonkey/Violentmonkey
 uv run slither-bridge --checkpoint runs/first/checkpoints/latest.pt

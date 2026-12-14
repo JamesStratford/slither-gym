@@ -27,7 +27,7 @@ def test_reset_spawns_live_snakes_inside_the_arena():
 def test_snake_moves_straight_at_cruise_speed(empty_arena):
     place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0)
     empty_arena.step(empty_arena.heading.clone(), no_boost(empty_arena))
-    expected = mechanics.cruise_speed(empty_arena.scale[0, 0]) * decision_seconds(empty_arena)
+    expected = empty_arena.mechanics.cruise_speed(empty_arena.scale[0, 0]) * decision_seconds(empty_arena)
     assert torch.allclose(empty_arena.head_xy[0, 0], torch.tensor([float(expected), 0.0]), atol=1e-3)
 
 
@@ -35,17 +35,20 @@ def test_turning_is_limited_by_turn_rate(empty_arena):
     place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0)
     target = torch.full_like(empty_arena.heading, math.pi / 2)
     empty_arena.step(target, no_boost(empty_arena))
-    max_turn = mechanics.turn_rate(empty_arena.scale[0, 0]) * decision_seconds(empty_arena)
+    scale = empty_arena.scale[0, 0]
+    speed = empty_arena.mechanics.cruise_speed(scale)
+    max_turn = empty_arena.mechanics.turn_rate(scale, speed) * decision_seconds(empty_arena)
     assert abs(empty_arena.heading[0, 0].item() - float(max_turn)) < 1e-4
 
 
-def test_body_follows_the_head_path(empty_arena):
+def test_body_follows_the_head_path_without_tightening(empty_arena):
+    empty_arena.game.body_tightening = 0.0
     place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0, score=200.0)
     for _ in range(30):
         empty_arena.step(empty_arena.heading.clone(), no_boost(empty_arena))
     body, valid = empty_arena.body_points()
     spacing = (body[0, 0, :-1] - body[0, 0, 1:]).norm(dim=-1)[valid[0, 0, 1:]]
-    assert torch.allclose(spacing, torch.full_like(spacing, empty_arena.config.segment_spacing), atol=1e-2)
+    assert torch.allclose(spacing, torch.full_like(spacing, empty_arena.game.segment_spacing), atol=1e-2)
     assert torch.all(body[0, 0, valid[0, 0], 1].abs() < 1e-3)
 
 
@@ -95,7 +98,7 @@ def test_boost_is_faster_costs_score_and_drops_food(empty_arena):
     boost[0, 0] = True
     for _ in range(4):
         events = empty_arena.step(empty_arena.heading.clone(), boost)
-    expected_distance = mechanics.BOOST_SPEED_UNITS * decision_seconds(empty_arena) * 4
+    expected_distance = empty_arena.mechanics.boost_speed * decision_seconds(empty_arena) * 4
     assert abs(empty_arena.head_xy[0, 0, 0].item() - expected_distance) < 1e-2
     assert empty_arena.score[0, 0] < 300.0
     assert events.score_gain[0, 0] < 0

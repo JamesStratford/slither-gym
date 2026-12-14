@@ -17,7 +17,7 @@ from slither_gym.env import NUM_TURNS, SelfPlayArena
 def measure(worlds: int, device: torch.device, compile: bool, steps: int) -> tuple[float, float]:
     config = TrainConfig()
     arena = replace(config.arena, num_worlds=worlds)
-    env = SelfPlayArena(arena, config.observation, config.reward, device, compile=compile)
+    env = SelfPlayArena(replace(config, arena=arena), device, compile=compile)
     env.reset()
     slots = env.policy_slots.numel()
 
