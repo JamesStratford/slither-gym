@@ -65,6 +65,10 @@ class ArenaConfig:
     # Probability an agent's previous action is repeated instead of the new one: emulates the
     # real game's network latency so the policy doesn't rely on frame-perfect control.
     sticky_action_prob: float = 0.1
+    # Each policy snake's actions take effect this many decisions late, drawn per life from
+    # 0..action_delay_max (0-133 ms at 15 decisions/s): the live game's ping plus the bridge.
+    # Steering targets are absolute headings fixed when decided, as the bridge sends them.
+    action_delay_max: int = 2
 
     @property
     def bot_snakes_per_world(self) -> int:
@@ -85,6 +89,9 @@ class ObservationConfig:
     body_interpolation: int = 1
     # Draw other snakes' headings on their heads, so the policy sees where they're going.
     motion_channels: bool = True
+    # Append the policy's previous action (turn one-hot, boost) to the scalars, so it knows what
+    # it has already committed to while that action is still taking effect.
+    previous_action: bool = True
 
 
 @dataclass

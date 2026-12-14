@@ -30,11 +30,13 @@ import websockets
 from slither_gym import mechanics
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import GameConstants
-from slither_gym.env import TURN_OFFSETS
+from slither_gym.env import TURN_OFFSETS, previous_action_features, straight_actions
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Snapshot
 
 MAX_SNAKES = 48
+MAX_FOODS = 4096  # visible food is padded or cut to this, nearest first
+TIMING_REPORT_EVERY = 300  # decisions, about 20 s of play
 NEW_LIFE_PAUSE_S = 1.0  # longer than any gap between decisions while alive
 
 # The client only sees a food's radius; its score value is decided by the server. The
@@ -82,42 +84,71 @@ class GameAction:
 
 def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConstants,
                           device: torch.device) -> Snapshot:
-    """Build a one-world Snapshot from the userscript payload; slot 0 is the player."""
+    """Build a one-world Snapshot from the userscript payload; slot 0 is the player.
+
+    Snakes are padded to MAX_SNAKES and food to MAX_FOODS, so every snapshot has the same shapes.
+    """
     arena = payload["arena"]
     center = torch.tensor([arena["x"], arena["y"]], dtype=torch.float32)
     snakes = [payload["me"], *_nearest_snakes(payload["me"], payload["snakes"])]
     count = len(snakes)
 
-    head_xy = torch.tensor([[snake["x"], snake["y"]] for snake in snakes], dtype=torch.float32) - center
-    body_xy = torch.zeros(count, max_segments, 2)
-    body_valid = torch.zeros(count, max_segments, dtype=torch.bool)
+    head_xy = torch.zeros(MAX_SNAKES, 2)
+    head_xy[:count] = torch.tensor([[snake["x"], snake["y"]] for snake in snakes], dtype=torch.float32) - center
+    body_xy = torch.zeros(MAX_SNAKES, max_segments, 2)
+    body_valid = torch.zeros(MAX_SNAKES, max_segments, dtype=torch.bool)
     for index, snake in enumerate(snakes):
         parts = torch.tensor(snake["parts"], dtype=torch.float32).view(-1, 2)[:max_segments]
         body_xy[index, : len(parts)] = parts - center
         body_valid[index, : len(parts)] = True
 
-    scale = torch.tensor([float(snake["sc"]) for snake in snakes])
-    foods = torch.tensor(payload["foods"], dtype=torch.float32).view(-1, 3)
-    if len(foods) == 0:
-        foods = torch.zeros(1, 3)
-    food_alive = torch.ones(len(foods), dtype=torch.bool) if payload["foods"] else torch.zeros(1, dtype=torch.bool)
+    def per_snake(values: list[float], dtype=torch.float32) -> torch.Tensor:
+        padded = torch.zeros(MAX_SNAKES, dtype=dtype)
+        padded[:count] = torch.tensor(values, dtype=dtype)
+        return padded
+
+    scale = per_snake([float(snake["sc"]) for snake in snakes])
+    scale[count:] = 1.0
+    foods = _nearest_foods(payload["me"], torch.tensor(payload["foods"], dtype=torch.float32).view(-1, 3))
+    food_xy, food_radius = torch.zeros(MAX_FOODS, 2), torch.zeros(MAX_FOODS)
+    food_alive = torch.zeros(MAX_FOODS, dtype=torch.bool)
+    food_xy[: len(foods)] = foods[:, :2] - center
+    food_radius[: len(foods)] = foods[:, 2]
+    food_alive[: len(foods)] = True
 
     to_world = lambda tensor: tensor.unsqueeze(0).to(device)
     return Snapshot(
         head_xy=to_world(head_xy),
-        heading=to_world(torch.tensor([float(snake["ang"]) for snake in snakes])),
+        heading=to_world(per_snake([float(snake["ang"]) for snake in snakes])),
         radius=to_world(mechanics.body_radius(scale)),
         scale=to_world(scale),
-        score=to_world(torch.tensor([float(snake["score"]) for snake in snakes])),
-        alive=to_world(torch.ones(count, dtype=torch.bool)),
-        boosting=to_world(torch.tensor([is_boosting(float(snake["sp"]), constants) for snake in snakes])),
+        score=to_world(per_snake([float(snake["score"]) for snake in snakes])),
+        alive=to_world(torch.arange(MAX_SNAKES) < count),
+        boosting=to_world(per_snake([is_boosting(float(snake["sp"]), constants) for snake in snakes], torch.bool)),
         body_xy=to_world(body_xy),
         body_valid=to_world(body_valid),
-        food_xy=to_world(foods[:, :2] - center),
-        food_value=to_world(food_value_from_radius(foods[:, 2])),
+        food_xy=to_world(food_xy),
+        food_value=to_world(food_value_from_radius(food_radius) * food_alive),
         food_alive=to_world(food_alive),
         arena_radius=torch.tensor([float(arena["radius"])], device=device),
     )
+
+
+def _nearest_foods(me: dict, foods: torch.Tensor) -> torch.Tensor:
+    if len(foods) <= MAX_FOODS:
+        return foods
+    distance = (foods[:, 0] - me["x"]) ** 2 + (foods[:, 1] - me["y"]) ** 2
+    return foods[distance.argsort()[:MAX_FOODS]]
+
+
+# A lone starting snake at the arena centre: enough to compile the bridge's code before play.
+WARM_UP_PAYLOAD = {
+    "arena": {"x": 21600.0, "y": 21600.0, "radius": 21600.0},
+    "me": {"x": 21600.0, "y": 21600.0, "ang": 0.0, "sc": 1.0, "sp": 5.39, "score": 10.0,
+           "parts": [coordinate for index in range(1, 8) for coordinate in (21600.0 - 24.0 * index, 21600.0)]},
+    "snakes": [],
+    "foods": [21650.0, 21600.0, 5.0],
+}
 
 
 def _nearest_snakes(me: dict, snakes: list[dict]) -> list[dict]:
@@ -126,17 +157,23 @@ def _nearest_snakes(me: dict, snakes: list[dict]) -> list[dict]:
 
 
 class PolicyController:
-    def __init__(self, checkpoint: str, device: torch.device, deterministic: bool):
+    def __init__(self, checkpoint: str, device: torch.device, deterministic: bool, compile: bool = False):
         self.policy, self.config = load_policy(checkpoint, device)
         self.device = device
         self.deterministic = deterministic
-        self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score)
+        # Snapshots are padded to fixed sizes, so compiled code is built once and reused.
+        self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score, compile=compile)
+        self._act = torch.compile(self.policy.act) if compile else self.policy.act
         self.player_slot = torch.tensor([0], device=device)
-        self.memory = self.policy.initial_memory(1, device)
         self.last_decision_at = float("-inf")
+        self.decision_times_ms: list[float] = []
+        self.start_new_life()
+        if compile:
+            self._warm_up()
 
     def start_new_life(self) -> None:
         self.memory = self.policy.initial_memory(1, self.device)
+        self.previous_action = straight_actions(1, device=self.device)
 
     @property
     def decision_ms(self) -> float:
@@ -152,20 +189,44 @@ class PolicyController:
             for line in mismatches:
                 print(f"    {line}", flush=True)
 
-    @torch.no_grad()
+    @torch.inference_mode()
     def decide(self, payload: dict) -> GameAction:
-        constants = self.config.game
-        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device)
-        grid, scalars = self.encoder.encode(snapshot, self.player_slot)
+        started = time.perf_counter()
         # The userscript stops sending while dead, so a long pause means a new life (or a new game).
         now = time.monotonic()
         if now - self.last_decision_at > NEW_LIFE_PAUSE_S:
             self.start_new_life()
         self.last_decision_at = now
-        actions, _, _, self.memory = self.policy.act(grid[:, 0], scalars[:, 0], self.memory,
-                                                     deterministic=self.deterministic)
+
+        constants = self.config.game
+        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device)
+        grid, scalars = self.encoder.encode(snapshot, self.player_slot)
+        if self.config.observation.previous_action:
+            scalars = torch.cat((scalars[:, 0], previous_action_features(self.previous_action)), dim=-1)
+        else:
+            scalars = scalars[:, 0]
+        actions, _, _, self.memory = self._act(grid[:, 0], scalars, self.memory, deterministic=self.deterministic)
+        self.previous_action = actions
         turn, boost = actions[0].tolist()
+        self._record_decision_time(started)
         return GameAction(angle=float(payload["me"]["ang"]) + TURN_OFFSETS[turn], boost=bool(boost))
+
+    def _record_decision_time(self, started: float) -> None:
+        self.decision_times_ms.append(1000.0 * (time.perf_counter() - started))
+        if len(self.decision_times_ms) == TIMING_REPORT_EVERY:
+            times = sorted(self.decision_times_ms)
+            print(f"decision time: median {times[len(times) // 2]:.1f} ms, "
+                  f"95th percentile {times[int(0.95 * len(times))]:.1f} ms", flush=True)
+            self.decision_times_ms.clear()
+
+    def _warm_up(self) -> None:
+        """Compile before the first real decision, which would otherwise take seconds."""
+        started = time.perf_counter()
+        for _ in range(3):
+            self.decide(WARM_UP_PAYLOAD)
+        self.last_decision_at = float("-inf")
+        self.decision_times_ms.clear()
+        print(f"compiled in {time.perf_counter() - started:.0f} s", flush=True)
 
 
 async def serve(controller: PolicyController, host: str, port: int) -> None:
@@ -198,8 +259,11 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=10043)
     parser.add_argument("--deterministic", action="store_true", help="take the most likely action")
+    parser.add_argument("--no-compile", action="store_true", help="skip compiling (compiling needs a GPU)")
     args = parser.parse_args(argv)
-    controller = PolicyController(args.checkpoint, torch.device(args.device), args.deterministic)
+    device = torch.device(args.device)
+    controller = PolicyController(args.checkpoint, device, args.deterministic,
+                                  compile=device.type == "cuda" and not args.no_compile)
     asyncio.run(serve(controller, args.host, args.port))
 
 

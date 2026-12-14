@@ -16,7 +16,7 @@ from dataclasses import dataclass
 import torch
 
 from slither_gym import bots
-from slither_gym.config import TrainConfig
+from slither_gym.config import ObservationConfig, TrainConfig
 from slither_gym.observation import NUM_SCALARS, ObservationEncoder
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
@@ -25,6 +25,25 @@ TURN_OFFSETS = (-math.pi / 2, -math.pi / 4, -math.pi / 8, -math.pi / 16, 0.0,
 NUM_TURNS = len(TURN_OFFSETS)
 NUM_BOOST = 2
 STRAIGHT_ACTION = TURN_OFFSETS.index(0.0)
+
+
+PREVIOUS_ACTION_SIZE = NUM_TURNS + 1  # turn one-hot, boost
+
+
+def scalar_count(config: ObservationConfig) -> int:
+    return NUM_SCALARS + (PREVIOUS_ACTION_SIZE if config.previous_action else 0)
+
+
+def previous_action_features(actions: torch.Tensor) -> torch.Tensor:
+    """(..., 2) actions -> (..., PREVIOUS_ACTION_SIZE) floats: the turn one-hot, then boost."""
+    turn = torch.nn.functional.one_hot(actions[..., 0], NUM_TURNS).float()
+    return torch.cat((turn, actions[..., 1:].float()), dim=-1)
+
+
+def straight_actions(*shape: int, device: torch.device | str) -> torch.Tensor:
+    actions = torch.zeros(*shape, 2, dtype=torch.long, device=device)
+    actions[..., 0] = STRAIGHT_ACTION
+    return actions
 
 
 @dataclass
@@ -90,10 +109,14 @@ class SelfPlayArena:
         )
 
         shape = (arena_config.num_worlds, learners + opponents)
-        self.previous_actions = torch.zeros(*shape, 2, dtype=torch.long, device=self.device)
-        self.previous_actions[..., 0] = STRAIGHT_ACTION
+        self.previous_actions = straight_actions(*shape, device=self.device)  # applied, after sticky
+        self.chosen_actions = straight_actions(*shape, device=self.device)  # what the policies chose
         self.held_target = torch.zeros(shape, device=self.device)
         self.held_boost = torch.zeros(shape, dtype=torch.bool, device=self.device)
+        # Decided targets waiting to take effect: index d is the one decided d decisions ago.
+        self.pending_target = torch.zeros(*shape, arena_config.action_delay_max + 1, device=self.device)
+        self.pending_boost = torch.zeros_like(self.pending_target, dtype=torch.bool)
+        self.action_delay = torch.zeros(shape, dtype=torch.long, device=self.device)
         self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
         self.life_kills = torch.zeros_like(self.life_steps)
         self.life_prey_score = torch.zeros_like(self.life_steps)  # total score of the snakes killed
@@ -111,19 +134,22 @@ class SelfPlayArena:
         self.life_prey_score.zero_()
         self.life_corpse_eaten.zero_()
         self.spawn_score.copy_(self.arena.score)
+        self._start_policy_lives(torch.ones_like(self.chosen_actions[..., 0], dtype=torch.bool))
         return self.observe()
 
     def observe(self) -> Observation:
         if self.policy_slots.numel() == 0:
             return self._empty_observation()
         grid, scalars = self.encoder.encode(self.arena.snapshot(), self.policy_slots)
+        if self.encoder.config.previous_action:
+            scalars = torch.cat((scalars, previous_action_features(self.chosen_actions)), dim=-1)
         return Observation(grid, scalars)
 
     def _empty_observation(self) -> Observation:
         size = self.encoder.config.grid_size
         channels = self.encoder.num_channels
         grid = torch.zeros(self.num_worlds, 0, channels, size, size, dtype=torch.uint8, device=self.device)
-        return Observation(grid, torch.zeros(self.num_worlds, 0, NUM_SCALARS, device=self.device))
+        return Observation(grid, torch.zeros(self.num_worlds, 0, scalar_count(self.encoder.config), device=self.device))
 
     def step(self, policy_actions: torch.Tensor) -> tuple[Observation, torch.Tensor, torch.Tensor, EpisodeStats]:
         """Apply actions (B, learners + opponents, 2); return obs, reward (B, S), done (B, S), stats."""
@@ -136,6 +162,9 @@ class SelfPlayArena:
         `deciding` (learners + opponents,) bool marks the slots that act this step; the others
         keep steering at the target they chose last, for policies that decide less often.
         """
+        self.chosen_actions = policy_actions if deciding is None else torch.where(
+            deciding[None, :, None], policy_actions, self.chosen_actions
+        )
         policy_actions = self._apply_sticky_actions(policy_actions)
         target_heading, boost = self._targets_for_all_slots(policy_actions, deciding)
         events = self.arena.step(target_heading, boost)
@@ -169,6 +198,7 @@ class SelfPlayArena:
             policy_target = torch.where(deciding, policy_target, self.held_target)
             policy_boost = torch.where(deciding, policy_boost, self.held_boost)
         self.held_target, self.held_boost = policy_target, policy_boost
+        policy_target, policy_boost = self._delayed(policy_target, policy_boost)
         target[:, policy] = policy_target
         boost[:, policy] = policy_boost
         if self.bot_slots.numel():
@@ -178,6 +208,13 @@ class SelfPlayArena:
             target[:, self.bot_slots] = bot_target
             boost[:, self.bot_slots] = bot_boost
         return target, boost
+
+    def _delayed(self, target: torch.Tensor, boost: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Queue this decision's targets and return the ones whose delay is up."""
+        self.pending_target = torch.cat((target[..., None], self.pending_target[..., :-1]), dim=-1)
+        self.pending_boost = torch.cat((boost[..., None], self.pending_boost[..., :-1]), dim=-1)
+        delay = self.action_delay[..., None]
+        return self.pending_target.gather(-1, delay).squeeze(-1), self.pending_boost.gather(-1, delay).squeeze(-1)
 
     def _reward(self, events: DecisionEvents) -> torch.Tensor:
         config = self.reward_config
@@ -225,6 +262,19 @@ class SelfPlayArena:
             killed_by_role=pick(killer_role),
         )
 
+    def _start_policy_lives(self, starting: torch.Tensor) -> None:
+        """Clear what policy snakes `starting` (B, learners + opponents) carried from a past life."""
+        straight = straight_actions(*starting.shape, device=self.device)
+        self.previous_actions = torch.where(starting[..., None], straight, self.previous_actions)
+        self.chosen_actions = torch.where(starting[..., None], straight, self.chosen_actions)
+        heading = self.arena.heading[:, self.policy_slots]
+        self.held_target = torch.where(starting, heading, self.held_target)
+        self.held_boost = self.held_boost & ~starting
+        self.pending_target = torch.where(starting[..., None], heading[..., None], self.pending_target)
+        self.pending_boost = self.pending_boost & ~starting[..., None]
+        new_delay = torch.randint_like(self.action_delay, 0, self.config.action_delay_max + 1)
+        self.action_delay = torch.where(starting, new_delay, self.action_delay)
+
     def _start_new_lives(self, died: torch.Tensor) -> None:
         self.arena.respawn(died)
         self.life_steps.masked_fill_(died, 0)
@@ -232,10 +282,6 @@ class SelfPlayArena:
         self.life_prey_score.masked_fill_(died, 0)
         self.life_corpse_eaten.masked_fill_(died, 0)
         self.spawn_score = torch.where(died, self.arena.score, self.spawn_score)
-        policy_died = died[:, : self.policy_slots.numel()]
-        self.previous_actions[..., 0].masked_fill_(policy_died, STRAIGHT_ACTION)
-        self.previous_actions[..., 1].masked_fill_(policy_died, 0)
-        self.held_target = torch.where(policy_died, self.arena.heading[:, self.policy_slots], self.held_target)
-        self.held_boost = self.held_boost & ~policy_died
+        self._start_policy_lives(died[:, : self.policy_slots.numel()])
         bot_died = died[:, self.policy_slots.numel():]
         self.bot_personality = self.bot_personality.resampled_where(bot_died, self._strategy_weights)

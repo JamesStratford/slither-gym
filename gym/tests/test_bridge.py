@@ -3,6 +3,7 @@ import torch
 from slither_gym.bridge import PolicyController, constant_mismatches, food_radius_from_value, snapshot_from_payload
 from slither_gym.checkpoint import build_policy, config_to_dict
 from slither_gym.config import GameConstants, ObservationConfig, TrainConfig
+from slither_gym.env import previous_action_features, straight_actions
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Arena
 
@@ -90,7 +91,8 @@ def test_bridge_forgets_after_a_pause_between_lives(tmp_path, monkeypatch):
     def memory_after_one_decision_from(memory):
         snapshot = snapshot_from_payload(payload, config.game.growth_table_segments, config.game, "cpu")
         grid, scalars = controller.encoder.encode(snapshot, controller.player_slot)
-        return controller.policy.act(grid[:, 0], scalars[:, 0], memory, deterministic=True)[3]
+        scalars = torch.cat((scalars[:, 0], previous_action_features(straight_actions(1, device="cpu"))), dim=-1)
+        return controller.policy.act(grid[:, 0], scalars, memory, deterministic=True)[3]
 
     first = memory_after_one_decision_from(None)
     for _ in range(3):
@@ -98,3 +100,29 @@ def test_bridge_forgets_after_a_pause_between_lives(tmp_path, monkeypatch):
     assert not torch.allclose(controller.memory[1], first[1])  # memory carries on within a life
     controller.decide(payload)  # after a 4.8 s pause: a new life, starting from fresh memory
     assert torch.allclose(controller.memory[1], first[1])
+
+
+
+def test_bridge_snapshots_have_fixed_shapes_for_compiled_code():
+    from slither_gym.bridge import MAX_FOODS, MAX_SNAKES, WARM_UP_PAYLOAD
+
+    constants = GameConstants()
+    small = snapshot_from_payload(WARM_UP_PAYLOAD, constants.growth_table_segments, constants, "cpu")
+    arena = Arena(small_arena_config(num_worlds=1))
+    arena.reset()
+    busy = snapshot_from_payload(payload_from_arena(arena), constants.growth_table_segments, constants, "cpu")
+    for name in ("head_xy", "body_xy", "food_xy", "alive"):
+        assert getattr(small, name).shape == getattr(busy, name).shape
+    assert small.alive.shape == (1, MAX_SNAKES) and small.alive.sum() == 1
+    assert small.food_alive.shape == (1, MAX_FOODS) and small.food_alive.sum() == 1
+
+
+def test_bridge_feeds_back_its_previous_action(tmp_path):
+    config = TrainConfig(arena=small_arena_config())
+    path = tmp_path / "previous.pt"
+    torch.save({"config": config_to_dict(config), "model": build_policy(config).state_dict()}, path)
+    controller = PolicyController(str(path), torch.device("cpu"), deterministic=False)
+    from slither_gym.bridge import WARM_UP_PAYLOAD
+    action = controller.decide(WARM_UP_PAYLOAD)
+    assert controller.previous_action.shape == (1, 2)
+    assert controller.previous_action[0, 1].item() == int(action.boost)

@@ -4,7 +4,8 @@ import torch
 
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
-from slither_gym.env import NUM_TURNS, SelfPlayArena
+from slither_gym.env import NUM_TURNS, STRAIGHT_ACTION, SelfPlayArena
+from slither_gym.observation import NUM_SCALARS
 from slither_gym.sim import BORDER, DecisionEvents
 from slither_gym.train import PPOTrainer
 
@@ -175,3 +176,53 @@ def test_the_league_is_saved_and_restored_with_the_run(tmp_path):
     resumed = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
     resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
     assert len(resumed.league.snapshots) == saved
+
+
+def test_actions_take_effect_after_each_snakes_delay():
+    config = replace(tiny_config(), arena=replace(tiny_config().arena, action_delay_max=2))
+    env = SelfPlayArena(config)
+    env.reset()
+    env.action_delay[:] = torch.tensor([0, 2, 1])
+    left = torch.zeros(config.arena.num_worlds, 3, 2, dtype=torch.long)  # the hardest left turn
+    headings = [env.arena.heading[:, :3].clone()]
+    for _ in range(3):
+        env.advance(left)
+        headings.append(env.arena.heading[:, :3].clone())
+    # Above the nudge from rounding targets to the game's angle steps, below a hard turn's swing.
+    turned = [(later - earlier).abs() > 0.05 for earlier, later in zip(headings, headings[1:])]
+    first_turn = [next(step for step, moved in enumerate(turned) if moved[0, slot]) for slot in range(3)]
+    assert first_turn == [0, 2, 1]
+
+
+def test_previous_action_is_observed_and_cleared_at_death():
+    env = SelfPlayArena(tiny_config())
+    env.reset()
+    actions = torch.zeros(tiny_config().arena.num_worlds, 3, 2, dtype=torch.long)
+    actions[..., 0], actions[..., 1] = 2, 1
+    env.advance(actions)
+    scalars = env.observe().scalars
+    assert scalars.shape[-1] == NUM_SCALARS + NUM_TURNS + 1
+    assert scalars[0, 0, NUM_SCALARS + 2] == 1.0 and scalars[0, 0, -1] == 1.0
+    died = torch.zeros_like(env.arena.alive)
+    died[0, 0] = True
+    env._start_new_lives(died)
+    scalars = env.observe().scalars
+    assert scalars[0, 0, NUM_SCALARS + STRAIGHT_ACTION] == 1.0 and scalars[0, 0, -1] == 0.0
+
+
+def test_resuming_with_new_inputs_keeps_the_trained_policy(tmp_path):
+    old_inputs = replace(tiny_config(), observation=ObservationConfig(grid_size=32, motion_channels=False,
+                                                                      previous_action=False))
+    PPOTrainer(old_inputs, tmp_path, torch.device("cpu"), compile=False).train()
+    old_policy, _ = load_policy(tmp_path / "checkpoints" / "latest.pt", "cpu")
+    longer = replace(tiny_config(), ppo=replace(tiny_config().ppo, total_steps=tiny_config().ppo.total_steps * 2))
+    resumed = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    observation = resumed.env.reset().flatten()
+    old_channels = [view * 8 + kind for view in range(2) for kind in range(6)]
+    with torch.no_grad():
+        new_out = resumed.policy(observation.grid, observation.scalars)[:3]
+        old_out = old_policy(observation.grid[:, old_channels], observation.scalars[:, :NUM_SCALARS])[:3]
+    for new, old in zip(new_out, old_out):
+        assert torch.allclose(new, old, atol=1e-5)
+    resumed.train()

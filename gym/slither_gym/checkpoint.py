@@ -8,15 +8,19 @@ import torch
 from slither_gym.config import (
     ArenaConfig, GameConstants, NetworkConfig, ObservationConfig, PPOConfig, RewardConfig, TrainConfig,
 )
+from slither_gym.env import scalar_count
 from slither_gym.network import ActorCritic
 from slither_gym.observation import channels_per_view, num_views, observation_channels
 
-INPUT_WEIGHT = "cnn.0.conv.weight"  # the only weight whose shape depends on the observation
+# The weights whose input width depends on the observation.
+INPUT_WEIGHT = "cnn.0.conv.weight"
+SCALAR_WEIGHT = "scalar_encoder.0.weight"
 
 # Fields added after checkpoints already existed, with the value that reproduces what those
 # checkpoints were trained with (new runs get the dataclass default instead).
 _LEGACY_DEFAULTS = {
-    "observation": {"fine_view_radius": 0.0, "motion_channels": False},
+    "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False},
+    "arena": {"action_delay_max": 0},
     "network": {"memory_size": 0},
     "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0, "corpse_food_per_score": 0.0},
 }
@@ -43,22 +47,28 @@ def config_to_dict(config: TrainConfig) -> dict:
 
 def build_policy(config: TrainConfig) -> ActorCritic:
     return ActorCritic(config.observation.grid_size, observation_channels(config.observation),
-                       memory_size=config.network.memory_size)
+                       memory_size=config.network.memory_size, scalar_size=scalar_count(config.observation))
 
 
-def input_channel_map(saved: ObservationConfig, wanted: ObservationConfig) -> list[int]:
-    """Where each of a checkpoint's input channels sits in a policy that also sees motion.
+def input_widenings(saved: ObservationConfig, wanted: ObservationConfig) -> dict[str, tuple[list[int], int]]:
+    """For each input weight a resumed checkpoint must widen: where its old inputs go, and the new width.
 
-    Only motion channels can be added: any other observation change alters what the existing
-    channels mean, and the trained weights would no longer fit them.
+    Only inputs can be added (motion channels, the previous action): any other observation
+    change alters what the existing inputs mean, and the trained weights would no longer fit.
     """
-    if replace(saved, motion_channels=wanted.motion_channels) != wanted:
-        raise ValueError("a resumed checkpoint can gain motion channels, but its other observation "
-                         "settings must stay as trained")
-    if saved.motion_channels and not wanted.motion_channels:
-        raise ValueError("a checkpoint trained with motion channels can't drop them")
-    wanted_layout = _channel_layout(wanted)
-    return [wanted_layout.index(channel) for channel in _channel_layout(saved)]
+    if replace(saved, motion_channels=wanted.motion_channels, previous_action=wanted.previous_action) != wanted:
+        raise ValueError("a resumed checkpoint can gain motion channels or the previous action, but its "
+                         "other observation settings must stay as trained")
+    if (saved.motion_channels and not wanted.motion_channels) or (saved.previous_action and not wanted.previous_action):
+        raise ValueError("a resumed checkpoint can't drop inputs it was trained with")
+    widenings = {}
+    if saved.motion_channels != wanted.motion_channels:
+        wanted_layout = _channel_layout(wanted)
+        channel_map = [wanted_layout.index(channel) for channel in _channel_layout(saved)]
+        widenings[INPUT_WEIGHT] = (channel_map, observation_channels(wanted))
+    if saved.previous_action != wanted.previous_action:
+        widenings[SCALAR_WEIGHT] = (list(range(scalar_count(saved))), scalar_count(wanted))
+    return widenings
 
 
 def expand_input_channels(tensor: torch.Tensor, channel_map: list[int], channels: int,
@@ -70,14 +80,15 @@ def expand_input_channels(tensor: torch.Tensor, channel_map: list[int], channels
 
 
 def adapt_policy_state(state: dict, saved: ObservationConfig, wanted: ObservationConfig) -> dict:
-    """Carry trained weights into a policy that also sees motion channels.
+    """Carry trained weights into a policy with more inputs.
 
     The new inputs get zero weights, so the adapted policy acts exactly like the checkpoint
     until training teaches it to use them.
     """
-    channel_map = input_channel_map(saved, wanted)
-    widened = expand_input_channels(state[INPUT_WEIGHT], channel_map, observation_channels(wanted))
-    return {**state, INPUT_WEIGHT: widened}
+    adapted = dict(state)
+    for name, (input_map, width) in input_widenings(saved, wanted).items():
+        adapted[name] = expand_input_channels(state[name], input_map, width)
+    return adapted
 
 
 def _channel_layout(config: ObservationConfig) -> list[tuple[int, int]]:

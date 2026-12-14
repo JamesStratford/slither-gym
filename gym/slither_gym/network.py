@@ -46,7 +46,7 @@ class ActorCritic(nn.Module):
     """
 
     def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512,
-                 memory_size: int = 0):
+                 memory_size: int = 0, scalar_size: int = NUM_SCALARS):
         super().__init__()
         self.grid_size = grid_size
         self.memory_size = memory_size
@@ -57,7 +57,7 @@ class ActorCritic(nn.Module):
         self.cnn = nn.Sequential(*stages, nn.ReLU(), nn.Flatten())
         cnn_size = in_channels * (grid_size // 2 ** len(stage_channels)) ** 2
 
-        self.scalar_encoder = nn.Sequential(nn.Linear(NUM_SCALARS, 64), nn.ReLU())
+        self.scalar_encoder = nn.Sequential(nn.Linear(scalar_size, 64), nn.ReLU())
         self.torso = nn.Sequential(nn.Linear(cnn_size + 64, hidden_size), nn.ReLU())
         self.turn_head = nn.Linear(hidden_size, NUM_TURNS)
         self.boost_head = nn.Linear(hidden_size, NUM_BOOST)
