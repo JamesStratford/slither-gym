@@ -17,7 +17,7 @@ import torch
 
 from slither_gym import bots
 from slither_gym.config import TrainConfig
-from slither_gym.observation import NUM_CHANNELS, NUM_SCALARS, ObservationEncoder
+from slither_gym.observation import NUM_SCALARS, ObservationEncoder
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
 TURN_OFFSETS = (-math.pi / 2, -math.pi / 4, -math.pi / 8, -math.pi / 16, 0.0,
@@ -49,6 +49,13 @@ class EpisodeStats:
     length: torch.Tensor
     kills: torch.Tensor
     killed_by_role: torch.Tensor  # role index from ROLE_NAMES
+
+
+@dataclass
+class StepOutcome:
+    reward: torch.Tensor  # (B, S)
+    events: DecisionEvents  # every slot's deaths and kills, before respawning
+    stats: EpisodeStats
 
 
 BORDER_ROLE = 3
@@ -106,11 +113,17 @@ class SelfPlayArena:
 
     def _empty_observation(self) -> Observation:
         size = self.encoder.config.grid_size
-        grid = torch.zeros(self.num_worlds, 0, NUM_CHANNELS, size, size, dtype=torch.uint8, device=self.device)
+        channels = self.encoder.num_channels
+        grid = torch.zeros(self.num_worlds, 0, channels, size, size, dtype=torch.uint8, device=self.device)
         return Observation(grid, torch.zeros(self.num_worlds, 0, NUM_SCALARS, device=self.device))
 
     def step(self, policy_actions: torch.Tensor) -> tuple[Observation, torch.Tensor, torch.Tensor, EpisodeStats]:
         """Apply actions (B, learners + opponents, 2); return obs, reward (B, S), done (B, S), stats."""
+        outcome = self.advance(policy_actions)
+        return self.observe(), outcome.reward, outcome.events.died, outcome.stats
+
+    def advance(self, policy_actions: torch.Tensor) -> "StepOutcome":
+        """Like `step`, without encoding observations: for callers that encode their own."""
         policy_actions = self._apply_sticky_actions(policy_actions)
         target_heading, boost = self._targets_for_all_slots(policy_actions)
         events = self.arena.step(target_heading, boost)
@@ -121,7 +134,7 @@ class SelfPlayArena:
         stats = self._finished_learner_lives(events)
 
         self._start_new_lives(events.died)
-        return self.observe(), reward, events.died, stats
+        return StepOutcome(reward, events, stats)
 
     def _apply_sticky_actions(self, actions: torch.Tensor) -> torch.Tensor:
         sticky = torch.rand(actions.shape[:2], device=self.device)

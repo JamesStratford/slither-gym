@@ -25,7 +25,7 @@ def test_env_step_shapes_and_episode_stats():
     env = SelfPlayArena(config)
     observation = env.reset()
     worlds, policy_slots = config.arena.num_worlds, 3
-    assert observation.grid.shape == (worlds, policy_slots, 6, 32, 32)
+    assert observation.grid.shape == (worlds, policy_slots, 12, 32, 32)  # coarse + fine view
     assert observation.grid.dtype == torch.uint8
     for _ in range(20):
         actions = torch.stack((torch.randint(0, NUM_TURNS, (worlds, policy_slots)),

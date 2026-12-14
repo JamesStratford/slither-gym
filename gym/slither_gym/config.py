@@ -74,6 +74,9 @@ class ArenaConfig:
 class ObservationConfig:
     grid_size: int = 64
     view_radius: float = 1000.0  # at the smallest size
+    # Second, zoomed-in view around the head (0 disables it). At 300 a cell is ~9 units,
+    # finer than the thinnest body (29), so gaps worth threading through are visible.
+    fine_view_radius: float = 300.0
     # Widen the view as the snake grows, like the game client's camera zoom (up to ~1.7x).
     zoom_with_size: bool = True
     # Points drawn per body gap. Tightened bodies settle ~24 units apart, under the smallest

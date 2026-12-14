@@ -1,6 +1,8 @@
 """Egocentric grid observations: the observer's heading always points to the top of the grid.
 
-Channels:
+Each observation stacks one or two views centred on the head: the coarse view sees far
+enough to plan, the optional fine view (a zoomed-in copy of the same channels) resolves the
+gaps between bodies that matter when dodging, cutting off and coiling. Channels per view:
     0 food          log-scaled food value per cell
     1 other bodies  body radius of other snakes (thickness), max over overlaps
     2 other heads   0.5, or 1.0 while that snake boosts
@@ -18,12 +20,20 @@ from slither_gym.config import ObservationConfig
 from slither_gym.sim import Snapshot
 
 FOOD, OTHER_BODY, OTHER_HEAD, RELATIVE_SIZE, OWN_BODY, OUTSIDE = range(6)
-NUM_CHANNELS = 6
+NUM_CHANNELS = 6  # per view
 NUM_SCALARS = 8
 
 _FOOD_SATURATION = math.log1p(10.0)
 _SCORE_NORMALIZER = math.log(10_000.0)
 _SPARE_CELLS = 4096
+
+
+def num_views(config: ObservationConfig) -> int:
+    return 2 if config.fine_view_radius > 0 else 1
+
+
+def observation_channels(config: ObservationConfig) -> int:
+    return NUM_CHANNELS * num_views(config)
 
 
 class ObservationEncoder:
@@ -39,27 +49,35 @@ class ObservationEncoder:
         """
         return self._encode(snapshot, observers)
 
+    @property
+    def num_channels(self) -> int:
+        return observation_channels(self.config)
+
     def _encode_eager(self, snapshot: Snapshot, observers: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        pose = _ObserverPose.from_snapshot(snapshot, observers, self.config)
-        canvas = self._empty_canvas(pose)
-        self._draw_food(canvas, snapshot, pose)
-        self._draw_snakes(canvas, snapshot, pose, observers)
+        poses = _ObserverPose.views_from_snapshot(snapshot, observers, self.config)
+        canvas = self._empty_canvas(poses[0])
+        bodies = _drawn_body_points(snapshot, self.config.body_interpolation)
+        for view, pose in enumerate(poses):
+            first_channel = view * NUM_CHANNELS
+            self._draw_food(canvas, snapshot, pose, first_channel)
+            self._draw_snakes(canvas, snapshot, pose, observers, bodies, first_channel)
         grid = self._grid_view(canvas)
-        grid[:, :, OUTSIDE] = self._outside_arena(snapshot, pose)
+        for view, pose in enumerate(poses):
+            grid[:, :, view * NUM_CHANNELS + OUTSIDE] = self._outside_arena(snapshot, pose)
         grid_uint8 = (grid.clamp(0, 1) * 255).round().to(torch.uint8)
-        return grid_uint8, self._scalars(snapshot, pose, observers)
+        return grid_uint8, self._scalars(snapshot, poses[0], observers)
 
     def _empty_canvas(self, pose: "_ObserverPose") -> torch.Tensor:
         """Flat (B, So, C*G*G + spare) buffer: the grid followed by spare cells that absorb
         writes from points outside the view, spread out so atomics don't pile onto one cell."""
         worlds, observers = pose.heading.shape
-        cells = NUM_CHANNELS * self.config.grid_size**2 + _SPARE_CELLS
+        cells = self.num_channels * self.config.grid_size**2 + _SPARE_CELLS
         return torch.zeros(worlds, observers, cells, device=pose.heading.device)
 
     def _grid_view(self, canvas: torch.Tensor) -> torch.Tensor:
-        size = self.config.grid_size
+        size, channels = self.config.grid_size, self.num_channels
         worlds, observers = canvas.shape[:2]
-        return canvas[..., : NUM_CHANNELS * size**2].view(worlds, observers, NUM_CHANNELS, size, size)
+        return canvas[..., : channels * size**2].view(worlds, observers, channels, size, size)
 
     def _cell_index(self, points: torch.Tensor, pose: "_ObserverPose") -> tuple[torch.Tensor, torch.Tensor]:
         """Map world points (B, P, 2) to flat cell indices (B, So, P) and an in-view mask."""
@@ -75,7 +93,7 @@ class ObservationEncoder:
 
     def _scatter(self, canvas, channel, cell, value, in_view, reduce: str) -> None:
         """Write values into the canvas at flat cell indices (B, So, P) of `channel`, in place."""
-        grid_cells = NUM_CHANNELS * self.config.grid_size**2
+        grid_cells = self.num_channels * self.config.grid_size**2
         point = torch.arange(cell.shape[-1], device=cell.device)
         spare = grid_cells + torch.remainder(point, _SPARE_CELLS)
         index = torch.where(in_view, cell + channel * self.config.grid_size**2, spare)
@@ -84,16 +102,16 @@ class ObservationEncoder:
         else:
             canvas.scatter_reduce_(2, index, value, reduce="amax")
 
-    def _draw_food(self, canvas, snapshot: Snapshot, pose) -> None:
+    def _draw_food(self, canvas, snapshot: Snapshot, pose, first_channel: int) -> None:
         cell, in_view = self._cell_index(snapshot.food_xy, pose)
         in_view &= snapshot.food_alive[:, None, :]
         value = snapshot.food_value[:, None, :].expand_as(in_view).contiguous()
-        self._scatter(canvas, FOOD, cell, value, in_view, reduce="sum")
-        food = self._grid_view(canvas)[:, :, FOOD]
+        self._scatter(canvas, first_channel + FOOD, cell, value, in_view, reduce="sum")
+        food = self._grid_view(canvas)[:, :, first_channel + FOOD]
         food.copy_(torch.log1p(food) / _FOOD_SATURATION)
 
-    def _draw_snakes(self, canvas, snapshot: Snapshot, pose, observers: torch.Tensor) -> None:
-        points, valid, owner = _drawn_body_points(snapshot, self.config.body_interpolation)
+    def _draw_snakes(self, canvas, snapshot: Snapshot, pose, observers: torch.Tensor, bodies, first_channel: int) -> None:
+        points, valid, owner = bodies
         cell, in_view = self._cell_index(points, pose)
         in_view &= valid[:, None, :]
         own = owner[None, None, :] == observers[None, :, None]
@@ -101,19 +119,19 @@ class ObservationEncoder:
 
         radius = snapshot.radius[:, owner] / (mechanics.BODY_RADIUS_PER_SCALE * mechanics.MAX_SCALE)
         radius = radius[:, None, :].expand_as(cell).contiguous()
-        self._scatter(canvas, OTHER_BODY, cell, radius, others, reduce="amax")
+        self._scatter(canvas, first_channel + OTHER_BODY, cell, radius, others, reduce="amax")
         # Occupancy only: a sum clamps to the same 1.0 and avoids slow max atomics.
-        self._scatter(canvas, OWN_BODY, cell, torch.ones_like(radius), in_view & own, reduce="sum")
+        self._scatter(canvas, first_channel + OWN_BODY, cell, torch.ones_like(radius), in_view & own, reduce="sum")
 
         log_score = torch.log(snapshot.score.clamp_min(1.0))
         size_ratio = torch.sigmoid(log_score[:, owner][:, None, :] - pose.log_score[..., None])
-        self._scatter(canvas, RELATIVE_SIZE, cell, size_ratio.contiguous(), others, reduce="amax")
+        self._scatter(canvas, first_channel + RELATIVE_SIZE, cell, size_ratio.contiguous(), others, reduce="amax")
 
         head_cell, head_in_view = self._cell_index(snapshot.head_xy, pose)
         is_other = observers[None, :, None] != torch.arange(snapshot.head_xy.shape[1], device=observers.device)
         head_visible = head_in_view & snapshot.alive[:, None, :] & is_other
         head_value = (0.5 + 0.5 * snapshot.boosting.float())[:, None, :].expand_as(head_cell).contiguous()
-        self._scatter(canvas, OTHER_HEAD, head_cell, head_value, head_visible, reduce="amax")
+        self._scatter(canvas, first_channel + OTHER_HEAD, head_cell, head_value, head_visible, reduce="amax")
 
     def _outside_arena(self, snapshot: Snapshot, pose) -> torch.Tensor:
         size = self.config.grid_size
@@ -159,14 +177,20 @@ class _ObserverPose:
         self.cell_size = 2.0 * view_radius / grid_size
 
     @classmethod
-    def from_snapshot(cls, snapshot: Snapshot, observers: torch.Tensor, config: ObservationConfig) -> "_ObserverPose":
+    def views_from_snapshot(cls, snapshot: Snapshot, observers: torch.Tensor,
+                            config: ObservationConfig) -> list["_ObserverPose"]:
+        """The coarse pose, then the fine one if enabled. Both widen together as the snake grows."""
         log_score = torch.log(snapshot.score[:, observers].clamp_min(1.0))
         scale = snapshot.scale[:, observers]
-        view_radius = torch.full_like(scale, config.view_radius)
+        zoom_out = torch.ones_like(scale)
         if config.zoom_with_size:
-            view_radius = view_radius * mechanics.SMALLEST_ZOOM / mechanics.camera_zoom(_segments_from_scale(scale))
-        return cls(snapshot.head_xy[:, observers], snapshot.heading[:, observers], log_score,
-                   view_radius, config.grid_size)
+            zoom_out = mechanics.SMALLEST_ZOOM / mechanics.camera_zoom(_segments_from_scale(scale))
+        radii = [config.view_radius] + ([config.fine_view_radius] if num_views(config) == 2 else [])
+        return [
+            cls(snapshot.head_xy[:, observers], snapshot.heading[:, observers], log_score,
+                radius * zoom_out, config.grid_size)
+            for radius in radii
+        ]
 
 
 def _segments_from_scale(scale: torch.Tensor) -> torch.Tensor:

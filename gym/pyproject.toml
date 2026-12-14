@@ -28,6 +28,7 @@ slither-train = "slither_gym.train:main"
 slither-watch = "slither_gym.watch:main"
 slither-bridge = "slither_gym.bridge:main"
 slither-bench = "slither_gym.bench:main"
+slither-gauntlet = "slither_gym.gauntlet:main"
 
 # uv-managed Python ships the C headers (pyconfig.h) Triton needs to build torch.compile kernels.
 [tool.uv]
