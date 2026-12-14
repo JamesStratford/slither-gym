@@ -206,11 +206,17 @@ class PPOTrainer:
         checkpoint["model"] = adapt_policy_state(checkpoint["model"], saved_observation, wanted)
         channel_map = input_channel_map(saved_observation, wanted)
         channels = observation_channels(wanted)
-        parameter_index = [name for name, _ in self.policy.named_parameters()].index(INPUT_WEIGHT)
-        moments = checkpoint["optimizer"]["state"][parameter_index]
-        moments["exp_avg"] = expand_input_channels(moments["exp_avg"], channel_map, channels)
+        names = [name for name, _ in self.policy.named_parameters()]
+        weight = self.policy.get_parameter(INPUT_WEIGHT)
+        moments = checkpoint["optimizer"]["state"][names.index(INPUT_WEIGHT)]
         variance = moments["exp_avg_sq"]
-        moments["exp_avg_sq"] = expand_input_channels(variance, channel_map, channels, fill=variance.mean().item())
+        widened = {
+            "exp_avg": expand_input_channels(moments["exp_avg"], channel_map, channels),
+            "exp_avg_sq": expand_input_channels(variance, channel_map, channels, fill=variance.mean().item()),
+        }
+        for key, moment in widened.items():
+            # Fused Adam needs each moment in its parameter's memory layout (channels_last here).
+            moments[key] = torch.empty_like(weight).copy_(moment)
         print(f"widened the checkpoint's input from {len(channel_map)} to {channels} channels", flush=True)
 
     # ------------------------------------------------------------------ main loop
