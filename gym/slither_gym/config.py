@@ -7,19 +7,19 @@ from dataclasses import dataclass, field
 class GameConstants:
     """Movement constants the game server sends when you join (init packet).
 
-    Defaults are the fallbacks in the current browser client. The live server may send
-    different values: the userscript reports them on connect and the bridge prints them,
-    so they can be copied here (e.g. --game.base_speed 5.39).
+    Speeds and the growth-table size are what the live server sent on 2026-12-14 (the
+    client's built-in fallbacks are 4.25 / 0.5 / 12 / 411). The userscript reports the
+    server's values on every join and the bridge warns when a checkpoint's differ.
     """
 
-    base_speed: float = 4.25  # nsp1: cruise speed = base + per_scale * scale (client units / 4 per frame)
-    speed_per_scale: float = 0.5  # nsp2
-    boost_speed: float = 12.0  # nsp3
+    base_speed: float = 5.39  # nsp1: cruise speed = base + per_scale * scale (client units / 4 per frame)
+    speed_per_scale: float = 0.4  # nsp2
+    boost_speed: float = 14.0  # nsp3
     turn_per_frame: float = 0.033  # mamu: rad per 8 ms frame before size/speed factors
     turn_speed_divisor: float = 4.8  # spangdv: snakes slower than this turn proportionally slower
     body_tightening: float = 0.43  # cst: pull of each body point toward its newer neighbour per new point
     segment_spacing: float = 42.0  # msl: distance between consecutive new body points
-    growth_table_segments: int = 411  # mscps: segment count where growth tables flatten out
+    growth_table_segments: int = 430  # mscps: segment count where growth tables flatten out
     steering_resolution: int = 251  # the client sends the wanted heading as one of this many directions
 
 

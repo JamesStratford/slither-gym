@@ -19,10 +19,10 @@ speed, turn and body constants are sent by the server when you join, so they liv
 
 | Mechanic | Model | Source |
 | --- | --- | --- |
-| Speed | cruise `(nsp1 + nsp2·scale)/4` units per 8 ms frame, boost `nsp3/4` (defaults 4.25, 0.5, 12) | client |
+| Speed | cruise `(nsp1 + nsp2·scale)/4` units per 8 ms frame, boost `nsp3/4` (5.39, 0.4, 14 as the live server sent them) | client + live server |
 | Turning | `mamu`·`(0.13 + 0.87·((7 − scale)/6)²)`·`min(1, speed/spangdv)` rad per frame toward the wanted heading | client |
 | Steering | wanted heading quantised to 251 directions, as the client sends it | client |
-| Growth | `fmlts`/`fpsls` tables map score to segments (score 10 = 2 segments, flat past `mscps` = 411) | client |
+| Growth | `fmlts`/`fpsls` tables map score to segments (score 10 = 2 segments, flat past `mscps` = 430 on the live server) | client + live server |
 | Size | `scale = min(6, 1 + (segments − 2)/106)`, body width `29·scale` | client |
 | Body | a new point every `msl` = 42 units; each new point pulls older points toward their newer neighbour by `cst` = 0.43 (ramping in over the 4th–7th newest), so bodies tighten and cut corners, settling ~24 units apart | client |
 | View | widens as the snake grows, following the client camera zoom (`gsc`), up to ~1.7× | client |

@@ -6,7 +6,7 @@
 // @match        http://slither.io/*
 // @run-at       document-end
 // @grant        unsafeWindow
-// @version      0.4.0
+// @version      0.5.0
 // ==/UserScript==
 
 // Payload format is documented in gym/slither_gym/bridge.py. Field names below (slither,
@@ -18,6 +18,7 @@ const FRAMES_PER_DECISION = 8;   // the simulator decides 7.5 times per second
 const VIEW_DISTANCE = 2500;      // covers the policy's view at its widest zoom (1700 radius, corners)
 const STEER_DISTANCE = 300;      // virtual mouse distance from the head, in screen pixels
 const AUTO_RESPAWN_MS = 3000;
+const SPAWN_TIMEOUT_MS = 20000;  // retry if a respawn hasn't put us in a game by then
 const DEFAULT_ARENA_RADIUS = 21600;
 const SERVER_CONSTANTS = ['nsp1', 'nsp2', 'nsp3', 'mamu', 'spangdv', 'cst', 'default_msl', 'mscps', 'grd', 'flux_grd', 'protocol_version'];
 
@@ -130,20 +131,40 @@ const steer = () => {
     setAcceleration(boost ? 1 : 0);
 };
 
-let respawnScheduled = false;
-const scheduleRespawn = () => {
-    if (respawnScheduled || typeof connect !== 'function') return;
-    respawnScheduled = true;
+// `slither` is also null while a game is still connecting, which takes several seconds:
+// only rejoin after a death we saw, and leave a join in progress alone.
+let playing = false;
+let respawnStartedAt = null;
+
+const rejoin = () => {
+    respawnStartedAt = Date.now();
+    connect();
+};
+
+const onDeath = () => {
+    playing = false;
     targetAngle = null;
     constantsSent = false;
-    setTimeout(() => { respawnScheduled = false; connect(); }, AUTO_RESPAWN_MS);
+    if (typeof connect !== 'function') return;
+    respawnStartedAt = Date.now();  // block the timeout retry until this rejoin has had its chance
+    setTimeout(rejoin, AUTO_RESPAWN_MS);
+};
+
+const handleNotPlaying = () => {
+    if (playing) {
+        onDeath();
+    } else if (respawnStartedAt !== null && Date.now() - respawnStartedAt > SPAWN_TIMEOUT_MS) {
+        rejoin();
+    }
 };
 
 const onRedraw = () => {
     if (!slither || slither.dead) {
-        scheduleRespawn();
+        handleNotPlaying();
         return;
     }
+    playing = true;
+    respawnStartedAt = null;
     if (++frame % FRAMES_PER_DECISION === 0) sendState();
     steer();
 };
