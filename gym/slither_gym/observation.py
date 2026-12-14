@@ -9,6 +9,10 @@ gaps between bodies that matter when dodging, cutting off and coiling. Channels 
     3 relative size sigmoid(log(other score / own score)) on other snakes' bodies
     4 own body
     5 outside arena
+    6 heading along     other heads: how much that snake heads the way I do (cos of the angle)
+    7 heading across    other heads: how much it heads to my right (sin of the angle)
+Channels 6-7 are on when `motion_channels` is set. A head's speed follows from its size and
+boost, which the other channels already show, so its heading is the missing piece of motion.
 """
 
 import math
@@ -19,8 +23,9 @@ from slither_gym import mechanics
 from slither_gym.config import ObservationConfig
 from slither_gym.sim import Snapshot
 
-FOOD, OTHER_BODY, OTHER_HEAD, RELATIVE_SIZE, OWN_BODY, OUTSIDE = range(6)
-NUM_CHANNELS = 6  # per view
+FOOD, OTHER_BODY, OTHER_HEAD, RELATIVE_SIZE, OWN_BODY, OUTSIDE, HEADING_ALONG, HEADING_ACROSS = range(8)
+BASE_CHANNELS = 6  # per view, without the motion channels
+MOTION_CHANNELS = 2
 NUM_SCALARS = 8
 
 _FOOD_SATURATION = math.log1p(10.0)
@@ -32,8 +37,12 @@ def num_views(config: ObservationConfig) -> int:
     return 2 if config.fine_view_radius > 0 else 1
 
 
+def channels_per_view(config: ObservationConfig) -> int:
+    return BASE_CHANNELS + (MOTION_CHANNELS if config.motion_channels else 0)
+
+
 def observation_channels(config: ObservationConfig) -> int:
-    return NUM_CHANNELS * num_views(config)
+    return channels_per_view(config) * num_views(config)
 
 
 class ObservationEncoder:
@@ -58,12 +67,12 @@ class ObservationEncoder:
         canvas = self._empty_canvas(poses[0])
         bodies = _drawn_body_points(snapshot, self.config.body_interpolation)
         for view, pose in enumerate(poses):
-            first_channel = view * NUM_CHANNELS
+            first_channel = view * channels_per_view(self.config)
             self._draw_food(canvas, snapshot, pose, first_channel)
             self._draw_snakes(canvas, snapshot, pose, observers, bodies, first_channel)
         grid = self._grid_view(canvas)
         for view, pose in enumerate(poses):
-            grid[:, :, view * NUM_CHANNELS + OUTSIDE] = self._outside_arena(snapshot, pose)
+            grid[:, :, view * channels_per_view(self.config) + OUTSIDE] = self._outside_arena(snapshot, pose)
         grid_uint8 = (grid.clamp(0, 1) * 255).round().to(torch.uint8)
         return grid_uint8, self._scalars(snapshot, poses[0], observers)
 
@@ -132,6 +141,12 @@ class ObservationEncoder:
         head_visible = head_in_view & snapshot.alive[:, None, :] & is_other
         head_value = (0.5 + 0.5 * snapshot.boosting.float())[:, None, :].expand_as(head_cell).contiguous()
         self._scatter(canvas, first_channel + OTHER_HEAD, head_cell, head_value, head_visible, reduce="amax")
+        if self.config.motion_channels:
+            relative_heading = snapshot.heading[:, None, :] - pose.heading[..., None]
+            for channel, component in ((HEADING_ALONG, torch.cos(relative_heading)),
+                                       (HEADING_ACROSS, torch.sin(relative_heading))):
+                self._scatter(canvas, first_channel + channel, head_cell, _nonzero_unit(component).contiguous(),
+                              head_visible, reduce="amax")
 
     def _outside_arena(self, snapshot: Snapshot, pose) -> torch.Tensor:
         size = self.config.grid_size
@@ -191,6 +206,11 @@ class _ObserverPose:
                 radius * zoom_out, config.grid_size)
             for radius in radii
         ]
+
+
+def _nonzero_unit(signed: torch.Tensor) -> torch.Tensor:
+    """Map [-1, 1] onto [1/255, 1], keeping 0 for "no head here" after uint8 rounding."""
+    return (1.0 + 254.0 * (signed + 1.0) / 2.0) / 255.0
 
 
 def _segments_from_scale(scale: torch.Tensor) -> torch.Tensor:

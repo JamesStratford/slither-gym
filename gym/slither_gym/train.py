@@ -15,11 +15,15 @@ from pathlib import Path
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from slither_gym.checkpoint import build_policy, config_from_dict, config_to_dict
+from slither_gym.checkpoint import (
+    INPUT_WEIGHT, adapt_policy_state, build_policy, config_from_dict, config_to_dict, expand_input_channels,
+    input_channel_map,
+)
 from slither_gym.cli import add_config_arguments, apply_config_arguments
 from slither_gym.config import TrainConfig
 from slither_gym.env import ROLE_NAMES, EpisodeStats, Observation, SelfPlayArena
 from slither_gym.network import ActorCritic
+from slither_gym.observation import observation_channels
 
 
 class RewardScaler:
@@ -182,12 +186,38 @@ class PPOTrainer:
 
     def load_checkpoint(self, path: Path) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
+        saved_observation = config_from_dict(checkpoint["config"]).observation
+        if saved_observation != self.config.observation:
+            self._adapt_to_wider_input(checkpoint, saved_observation)
         self.policy.load_state_dict(checkpoint["model"])
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.update = checkpoint["update"]
         self.global_step = checkpoint["global_step"]
         self.reward_scaler.load_state_dict(checkpoint["reward_scaler"])
         self.opponent_pool.add(self.policy)
+
+    def _adapt_to_wider_input(self, checkpoint: dict, saved_observation) -> None:
+        """Widen a checkpoint's input layer and its Adam moments in place to this run's channels.
+
+        New channels' moments start at zero for the mean and at the old channels' average for
+        the variance, so their first updates are normal-sized rather than lr / eps.
+        """
+        wanted = self.config.observation
+        checkpoint["model"] = adapt_policy_state(checkpoint["model"], saved_observation, wanted)
+        channel_map = input_channel_map(saved_observation, wanted)
+        channels = observation_channels(wanted)
+        names = [name for name, _ in self.policy.named_parameters()]
+        weight = self.policy.get_parameter(INPUT_WEIGHT)
+        moments = checkpoint["optimizer"]["state"][names.index(INPUT_WEIGHT)]
+        variance = moments["exp_avg_sq"]
+        widened = {
+            "exp_avg": expand_input_channels(moments["exp_avg"], channel_map, channels),
+            "exp_avg_sq": expand_input_channels(variance, channel_map, channels, fill=variance.mean().item()),
+        }
+        for key, moment in widened.items():
+            # Fused Adam needs each moment in its parameter's memory layout (channels_last here).
+            moments[key] = torch.empty_like(weight).copy_(moment)
+        print(f"widened the checkpoint's input from {len(channel_map)} to {channels} channels", flush=True)
 
     # ------------------------------------------------------------------ main loop
 

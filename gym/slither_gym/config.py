@@ -83,6 +83,8 @@ class ObservationConfig:
     # Points drawn per body gap. Tightened bodies settle ~24 units apart, under the smallest
     # cell (31 units at grid 64 / radius 1000), so 1 already draws them contiguous.
     body_interpolation: int = 1
+    # Draw other snakes' headings on their heads, so the policy sees where they're going.
+    motion_channels: bool = True
 
 
 @dataclass

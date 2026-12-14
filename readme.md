@@ -39,14 +39,18 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 
 ## Environment
 
-- **Observation**: egocentric 12×64×64 grid that rotates with the snake, so "ahead" is
-  always up. It stacks two views of the same six channels: a coarse one (radius 1000) to
+- **Observation**: egocentric 16×64×64 grid that rotates with the snake, so "ahead" is
+  always up. It stacks two views of the same eight channels: a coarse one (radius 1000) to
   plan with and a fine one (radius 300, ~9 units per cell) that resolves the gaps between
   bodies, which matter when dodging, cutting off and coiling. Both widen as the snake grows,
   like the game's camera. Channels: food, other bodies (thickness), other heads (boosting or
-  not), relative size of others, own body, outside the arena. Eight scalars add score, size,
+  not), relative size of others, own body, outside the arena, and two motion channels with
+  each other snake's heading relative to ours, drawn on its head. Eight scalars add score, size,
   boost availability, border distance and direction to the centre.
-  `--observation.fine_view_radius 0` turns the fine view off (older checkpoints load that way).
+  `--observation.fine_view_radius 0` turns the fine view off and `--observation.motion_channels false`
+  the motion channels (older checkpoints load that way). Resuming an older checkpoint with
+  motion channels on widens its first layer with zero weights for them, so it starts out
+  playing exactly as before.
 - **Action**: `MultiDiscrete([9, 2])`: a heading offset of 0, ±π/16, ±π/8, ±π/4 or ±π/2 from
   the current heading, and boost on/off. The snake turns toward the target at its size-limited
   turn rate, the same as steering at the cursor in the real game. It decides 15 times a second
@@ -140,8 +144,8 @@ steering at its last choice in between.
 
 ### Memory
 
-Rollouts store observations as uint8: 12×64×64 is 48 KB per sample, so the default 128
-worlds × 8 learners × 64 steps hold 3.2 GB, and a 256-world run with 64-step rollouts holds 6.4 GB.
+Rollouts store observations as uint8: 16×64×64 is 64 KB per sample, so the default 128
+worlds × 8 learners × 64 steps hold 4.3 GB, and a 192-world run with 32-step rollouts holds 3.2 GB.
 If the GPU is shared, for example with a game running, lower `--arena.num_worlds` and
 `--ppo.minibatch_size`. On Windows, overflowing VRAM spills silently into system memory
 and runs about 100× slower.
