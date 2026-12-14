@@ -91,7 +91,11 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 
 PPO written for this setup (`train.py`): rollouts, GAE and updates stay on the GPU,
 observations are stored as uint8, the network is an IMPALA-style ResNet run in bf16, and
-the simulator and encoder are fused with `torch.compile`.
+the simulator and encoder are fused with `torch.compile`. Each of its three downsampling
+stages (32, 64, 64 filters) is followed by `--network.blocks_per_stage` residual blocks (3 by
+default; checkpoints from before December 2026 have 2). A residual block's refinement starts
+at zero, so resuming a checkpoint with more blocks adds them as pass-throughs and the policy
+plays exactly as trained. Adam's state is carried over by layer name.
 
 The network has an LSTM memory (`--network.memory_size`, 256 by default, 0 for none) beside
 its torso, so it can track snakes that leave view and keep to a plan. Minibatches then hold

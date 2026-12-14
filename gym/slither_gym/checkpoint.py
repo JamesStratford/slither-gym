@@ -21,7 +21,7 @@ SCALAR_WEIGHT = "scalar_encoder.0.weight"
 _LEGACY_DEFAULTS = {
     "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False},
     "arena": {"action_delay_max": 0},
-    "network": {"memory_size": 0},
+    "network": {"memory_size": 0, "blocks_per_stage": 2},
     "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0, "corpse_food_per_score": 0.0},
 }
 
@@ -47,7 +47,8 @@ def config_to_dict(config: TrainConfig) -> dict:
 
 def build_policy(config: TrainConfig) -> ActorCritic:
     return ActorCritic(config.observation.grid_size, observation_channels(config.observation),
-                       memory_size=config.network.memory_size, scalar_size=scalar_count(config.observation))
+                       memory_size=config.network.memory_size, scalar_size=scalar_count(config.observation),
+                       blocks_per_stage=config.network.blocks_per_stage)
 
 
 def input_widenings(saved: ObservationConfig, wanted: ObservationConfig) -> dict[str, tuple[list[int], int]]:

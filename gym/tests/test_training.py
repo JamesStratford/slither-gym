@@ -226,3 +226,33 @@ def test_resuming_with_new_inputs_keeps_the_trained_policy(tmp_path):
     for new, old in zip(new_out, old_out):
         assert torch.allclose(new, old, atol=1e-5)
     resumed.train()
+
+
+def test_growing_the_network_keeps_the_trained_policy_and_its_optimizer_state(tmp_path):
+    shallow = replace(tiny_config(), network=NetworkConfig(memory_size=0, blocks_per_stage=2),
+                      observation=ObservationConfig(grid_size=32, previous_action=False))
+    first = PPOTrainer(shallow, tmp_path, torch.device("cpu"), compile=False)
+    first.train()
+    old_policy, _ = load_policy(tmp_path / "checkpoints" / "latest.pt", "cpu")
+    old_moments = {name: first.optimizer.state[parameter]["exp_avg_sq"].clone()
+                   for name, parameter in first.policy.named_parameters()}
+
+    longer = replace(tiny_config(), ppo=replace(tiny_config().ppo, total_steps=tiny_config().ppo.total_steps * 2))
+    grown = PPOTrainer(longer, tmp_path / "grown", torch.device("cpu"), compile=False)
+    grown.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    assert len(grown.policy.cnn[0].blocks) == 3
+
+    observation = grown.env.reset().flatten()
+    with torch.no_grad():
+        new_out = grown.policy(observation.grid, observation.scalars)[:3]
+        old_out = old_policy(observation.grid, observation.scalars[:, :NUM_SCALARS])[:3]
+    for new, old in zip(new_out, old_out):
+        assert torch.allclose(new, old, atol=1e-5)
+
+    for name, parameter in grown.policy.named_parameters():
+        state = grown.optimizer.state.get(parameter)
+        if name in old_moments and name != "scalar_encoder.0.weight":
+            assert torch.equal(state["exp_avg_sq"], old_moments[name]), name  # carried to the same layer
+        elif state:
+            assert state["exp_avg_sq"].shape == parameter.shape, name
+    grown.train()

@@ -99,6 +99,9 @@ class NetworkConfig:
     # LSTM memory beside the torso (0 for none): lets the policy track snakes that leave view,
     # see turning from one decision to the next, and keep to a plan such as an encirclement.
     memory_size: int = 256
+    # Residual blocks after each of the three downsampling stages: depth where the network
+    # reads the scene, which is where nearly all of its compute goes.
+    blocks_per_stage: int = 3
 
 
 @dataclass
