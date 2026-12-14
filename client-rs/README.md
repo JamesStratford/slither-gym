@@ -35,6 +35,20 @@ game server ──ws──▶ browser (official client + relay.user.js) ──ws
 3. Open slither.io and press Play. The relay forwards the game from the moment the page connects,
    and after a death it presses Play again (once you have played a first game).
 
+On Windows, `scripts\` wraps these commands (any extra arguments are passed on):
+
+| Script | Runs |
+| --- | --- |
+| `play.cmd [checkpoint] [bridge args]` | the bridge in its own console, then the window it steers |
+| `bridge.cmd [checkpoint] [bridge args]` | the bridge alone (`uv run --no-sync slither-bridge`); without a checkpoint, the most recently modified run's `checkpoints\latest.pt` |
+| `window-policy.cmd` | the window, policy steering |
+| `window.cmd` | the window, mouse steering |
+| `headless.cmd` | no window, policy steering |
+
+For example `scripts\play.cmd ..\gym\runs\predator-5\checkpoints\latest.pt --device cpu`. The bridge
+scripts look for `gym\` next to `client-rs\`; set `SLITHER_GYM` to point them at another checkout's
+`gym` folder (a worktree has no `runs\`, which is not in git).
+
 Window controls: the mouse steers (left button or space boosts), `P` hands the snake back to the
 browser's own mouse and takes it again, the mouse wheel zooms, `Esc` quits.
 
