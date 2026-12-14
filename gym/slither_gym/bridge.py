@@ -21,6 +21,7 @@ Body parts are listed newest (nearest the head) first.
 import argparse
 import asyncio
 import json
+import time
 from dataclasses import dataclass
 
 import torch
@@ -34,6 +35,7 @@ from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Snapshot
 
 MAX_SNAKES = 48
+NEW_LIFE_PAUSE_S = 1.0  # longer than any gap between decisions while alive
 
 # The client only sees a food's radius; its score value is decided by the server. The
 # simulator treats value as proportional to area. NOT YET CALIBRATED against the live game.
@@ -130,6 +132,11 @@ class PolicyController:
         self.deterministic = deterministic
         self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score)
         self.player_slot = torch.tensor([0], device=device)
+        self.memory = self.policy.initial_memory(1, device)
+        self.last_decision_at = float("-inf")
+
+    def start_new_life(self) -> None:
+        self.memory = self.policy.initial_memory(1, self.device)
 
     @property
     def decision_ms(self) -> float:
@@ -150,7 +157,13 @@ class PolicyController:
         constants = self.config.game
         snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device)
         grid, scalars = self.encoder.encode(snapshot, self.player_slot)
-        actions, _, _ = self.policy.act(grid[:, 0], scalars[:, 0], deterministic=self.deterministic)
+        # The userscript stops sending while dead, so a long pause means a new life (or a new game).
+        now = time.monotonic()
+        if now - self.last_decision_at > NEW_LIFE_PAUSE_S:
+            self.start_new_life()
+        self.last_decision_at = now
+        actions, _, _, self.memory = self.policy.act(grid[:, 0], scalars[:, 0], self.memory,
+                                                     deterministic=self.deterministic)
         turn, boost = actions[0].tolist()
         return GameAction(angle=float(payload["me"]["ang"]) + TURN_OFFSETS[turn], boost=bool(boost))
 

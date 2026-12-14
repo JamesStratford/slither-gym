@@ -33,10 +33,23 @@ class DownsampleStage(nn.Module):
         return self.blocks(self.pool(self.conv(x)))
 
 
+Memory = tuple[torch.Tensor, torch.Tensor]  # LSTM (hidden, cell), each (N, memory_size)
+
+
 class ActorCritic(nn.Module):
-    def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512):
+    """Image + scalars in, turn and boost distributions and a value out.
+
+    With `memory_size` > 0 an LSTM runs beside the torso and adds its output to the torso's
+    features, so the policy can track snakes that leave view and stick to a plan. Its output
+    layer starts at zero: a memory policy made from a memoryless checkpoint acts exactly like it
+    until training teaches the LSTM something worth adding.
+    """
+
+    def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512,
+                 memory_size: int = 0):
         super().__init__()
         self.grid_size = grid_size
+        self.memory_size = memory_size
         stages, in_channels = [], input_channels
         for out_channels in stage_channels:
             stages.append(DownsampleStage(in_channels, out_channels))
@@ -50,6 +63,13 @@ class ActorCritic(nn.Module):
         self.boost_head = nn.Linear(hidden_size, NUM_BOOST)
         self.value_head = nn.Linear(hidden_size, 1)
         self._init_heads()
+        # Registered after every memoryless layer, so their parameter order (and optimizer state
+        # indices) match a memoryless checkpoint's.
+        if memory_size:
+            self.memory_cell = nn.LSTMCell(hidden_size, memory_size)
+            self.memory_out = nn.Linear(memory_size, hidden_size)
+            nn.init.zeros_(self.memory_out.weight)
+            nn.init.zeros_(self.memory_out.bias)
 
     def _init_heads(self) -> None:
         for head, gain in ((self.turn_head, 0.01), (self.boost_head, 0.01), (self.value_head, 1.0)):
@@ -59,31 +79,79 @@ class ActorCritic(nn.Module):
         with torch.no_grad():
             self.boost_head.bias.copy_(torch.tensor([1.5, -1.5]))
 
-    def forward(self, grid: torch.Tensor, scalars: torch.Tensor):
-        # channels_last to match the weights: avoids layout conversions and cuts activation memory.
-        image = (grid.float() / 255.0).contiguous(memory_format=torch.channels_last)
-        features = torch.cat((self.cnn(image), self.scalar_encoder(scalars.float())), dim=-1)
-        hidden = self.torso(features)
-        return self.turn_head(hidden).float(), self.boost_head(hidden).float(), self.value_head(hidden).squeeze(-1).float()
+    def initial_memory(self, batch: int, device: torch.device | str) -> Memory | None:
+        if not self.memory_size:
+            return None
+        zeros = torch.zeros(batch, self.memory_size, device=device)
+        return zeros, zeros.clone()
 
-    def act(self, grid: torch.Tensor, scalars: torch.Tensor, deterministic: bool = False):
-        """Sample actions (N, 2) with their log-probs and value estimates."""
-        turn_logits, boost_logits, value = self(grid, scalars)
+    def forward(self, grid: torch.Tensor, scalars: torch.Tensor, memory: Memory | None = None):
+        """One decision for N snakes: turn logits, boost logits, value and the next memory."""
+        features = self._features(grid, scalars)
+        features, memory = self._remember(features, memory)
+        return (*self._heads(features), memory)
+
+    def act(self, grid: torch.Tensor, scalars: torch.Tensor, memory: Memory | None = None,
+            deterministic: bool = False):
+        """Sample actions (N, 2) with their log-probs, value estimates and the next memory."""
+        turn_logits, boost_logits, value, memory = self(grid, scalars, memory)
         turn_dist, boost_dist = _categorical(turn_logits), _categorical(boost_logits)
         if deterministic:
             turn, boost = turn_logits.argmax(-1), boost_logits.argmax(-1)
         else:
             turn, boost = turn_dist.sample(), boost_dist.sample()
         log_prob = turn_dist.log_prob(turn) + boost_dist.log_prob(boost)
-        return torch.stack((turn, boost), dim=-1), log_prob, value
+        return torch.stack((turn, boost), dim=-1), log_prob, value, memory
 
-    def evaluate(self, grid: torch.Tensor, scalars: torch.Tensor, actions: torch.Tensor):
-        """Log-prob, entropy and value for given actions (N, 2)."""
-        turn_logits, boost_logits, value = self(grid, scalars)
+    def evaluate(self, grid: torch.Tensor, scalars: torch.Tensor, actions: torch.Tensor,
+                 starts: torch.Tensor, memory: Memory | None):
+        """Log-prob, entropy and value for a rollout segment of T decisions by N snakes.
+
+        grid (T, N, C, G, G), scalars (T, N, D), actions (T, N, 2); `starts` (T, N) marks the
+        first decision of a new life, where memory resets; `memory` is what each snake held
+        before the segment. Outputs are (T, N).
+        """
+        steps, snakes = actions.shape[:2]
+        features = self._features(grid.flatten(0, 1), scalars.flatten(0, 1))
+        if self.memory_size:
+            features = self._remember_sequence(features.view(steps, snakes, -1), starts, memory).flatten(0, 1)
+        turn_logits, boost_logits, value = self._heads(features)
         turn_dist, boost_dist = _categorical(turn_logits), _categorical(boost_logits)
-        log_prob = turn_dist.log_prob(actions[:, 0]) + boost_dist.log_prob(actions[:, 1])
+        flat_actions = actions.flatten(0, 1)
+        log_prob = turn_dist.log_prob(flat_actions[:, 0]) + boost_dist.log_prob(flat_actions[:, 1])
         entropy = turn_dist.entropy() + boost_dist.entropy()
-        return log_prob, entropy, value
+        return log_prob.view(steps, snakes), entropy.view(steps, snakes), value.view(steps, snakes)
+
+    def _features(self, grid: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
+        # channels_last to match the weights: avoids layout conversions and cuts activation memory.
+        image = (grid.float() / 255.0).contiguous(memory_format=torch.channels_last)
+        return self.torso(torch.cat((self.cnn(image), self.scalar_encoder(scalars.float())), dim=-1))
+
+    def _remember(self, features: torch.Tensor, memory: Memory | None) -> tuple[torch.Tensor, Memory | None]:
+        if not self.memory_size:
+            return features, None
+        hidden, cell = self.memory_cell(features, memory)
+        return features + self.memory_out(hidden), (hidden, cell)
+
+    def _remember_sequence(self, features: torch.Tensor, starts: torch.Tensor, memory: Memory) -> torch.Tensor:
+        outputs = []
+        for step in range(features.shape[0]):
+            memory = forget(memory, starts[step])
+            remembered, memory = self._remember(features[step], memory)
+            outputs.append(remembered)
+        return torch.stack(outputs)
+
+    def _heads(self, features: torch.Tensor):
+        return (self.turn_head(features).float(), self.boost_head(features).float(),
+                self.value_head(features).squeeze(-1).float())
+
+
+def forget(memory: Memory | None, mask: torch.Tensor) -> Memory | None:
+    """Zero the memory of snakes where `mask` (N,) is set: they are starting a new life."""
+    if memory is None:
+        return None
+    keep = (~mask).to(memory[0].dtype)[:, None]
+    return memory[0] * keep, memory[1] * keep
 
 
 def _categorical(logits: torch.Tensor) -> Categorical:

@@ -3,7 +3,7 @@ from dataclasses import replace
 import torch
 
 from slither_gym.checkpoint import load_policy
-from slither_gym.config import ObservationConfig, PPOConfig, TrainConfig
+from slither_gym.config import NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
 from slither_gym.env import NUM_TURNS, SelfPlayArena
 from slither_gym.sim import BORDER, DecisionEvents
 from slither_gym.train import PPOTrainer
@@ -16,7 +16,8 @@ def tiny_config() -> TrainConfig:
         arena=small_arena_config(snakes_per_world=4, learner_snakes_per_world=2, opponent_snakes_per_world=1),
         observation=ObservationConfig(grid_size=32),
         ppo=PPOConfig(total_steps=4 * 8 * 4, rollout_length=8, epochs=2, minibatch_size=16,
-                      snapshot_interval=1, opponent_refresh_interval=1, checkpoint_interval=2),
+                      snapshot_interval=1, opponent_refresh_interval=1, checkpoint_interval=2,
+                      archive_interval=2, opponent_groups=2),
     )
 
 
@@ -64,8 +65,9 @@ def test_ppo_trains_saves_and_reloads(tmp_path):
     policy, config = load_policy(checkpoint, "cpu")
     assert config == tiny_config()
     observation = SelfPlayArena(config).reset().flatten()
-    actions, _, _ = policy.act(observation.grid, observation.scalars)
+    actions, _, _, memory = policy.act(observation.grid, observation.scalars)
     assert actions.shape == (observation.grid.shape[0], 2)
+    assert memory[0].shape == (observation.grid.shape[0], config.network.memory_size)
 
 
 def test_resume_continues_from_saved_update(tmp_path):
@@ -109,7 +111,67 @@ def test_resuming_with_motion_channels_keeps_the_trained_policy(tmp_path):
     with torch.no_grad():
         new_out = second.policy(observation.grid, observation.scalars)
         old_out = old_policy(observation.grid[:, old_channels], observation.scalars)
-    for new, old in zip(new_out, old_out):
+    for new, old in zip(new_out[:3], old_out[:3]):
         assert torch.allclose(new, old, atol=1e-5)
     second.train()  # the widened optimizer state steps without shape errors
     assert second.update == 8
+
+
+def test_resuming_with_memory_keeps_the_trained_policy(tmp_path):
+    memoryless = replace(tiny_config(), network=NetworkConfig(memory_size=0))
+    PPOTrainer(memoryless, tmp_path, torch.device("cpu"), compile=False).train()
+    old_policy, _ = load_policy(tmp_path / "checkpoints" / "latest.pt", "cpu")
+
+    longer = replace(tiny_config(), ppo=replace(tiny_config().ppo, total_steps=tiny_config().ppo.total_steps * 2))
+    resumed = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    observation = resumed.env.reset().flatten()
+    with torch.no_grad():
+        memory = resumed.policy.initial_memory(observation.grid.shape[0], "cpu")
+        for _ in range(3):  # the memory fills up, but its output layer starts silent
+            *new_out, memory = resumed.policy(observation.grid, observation.scalars, memory)
+            old_out = old_policy(observation.grid, observation.scalars)[:3]
+            for new, old in zip(new_out, old_out):
+                assert torch.allclose(new, old, atol=1e-5)
+    resumed.train()
+    assert resumed.update == 8
+
+
+def test_replaying_a_rollout_reproduces_the_decisions_made_with_memory(tmp_path):
+    torch.manual_seed(0)
+    trainer = PPOTrainer(tiny_config(), tmp_path, torch.device("cpu"), compile=False)
+    with torch.no_grad():  # make the memory matter, as it will after training
+        trainer.policy.memory_out.weight.normal_(0.0, 0.5)
+    observation = trainer.env.reset()
+    trainer.opponents.choose(trainer.league, trainer.league_rng)
+    trainer.learner_memory = trainer.policy.initial_memory(trainer.num_agents, "cpu")
+    trainer.learner_memory = (trainer.learner_memory[0] + 0.3, trainer.learner_memory[1] - 0.2)
+    advance = trainer.env.advance
+
+    def advance_with_a_death(*args, **kwargs):
+        outcome = advance(*args, **kwargs)
+        if not advance_with_a_death.done:
+            outcome.events.died[0, 0] = advance_with_a_death.done = True  # learner 0 "dies" on step 1
+        return outcome
+
+    advance_with_a_death.done = False
+    trainer.env.advance = advance_with_a_death
+    rollout, _ = trainer._collect_rollout(observation)
+    assert rollout.starts[1, 0] and not rollout.starts[1, 1:].any()
+    segments = rollout.segments(sequences=True)
+    with torch.no_grad():
+        log_probs, _, values = trainer.policy.evaluate(segments.grid, segments.scalars, segments.actions,
+                                                       segments.starts, segments.memory)
+    assert torch.allclose(log_probs, rollout.log_probs, atol=1e-4)
+    assert torch.allclose(values, rollout.values, atol=1e-4)
+
+
+def test_the_league_is_saved_and_restored_with_the_run(tmp_path):
+    trainer = PPOTrainer(tiny_config(), tmp_path, torch.device("cpu"), compile=False)
+    trainer.train()
+    saved = len(trainer.league.snapshots)
+    assert saved > 1
+    longer = replace(tiny_config(), ppo=replace(tiny_config().ppo, total_steps=tiny_config().ppo.total_steps * 2))
+    resumed = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    assert len(resumed.league.snapshots) == saved

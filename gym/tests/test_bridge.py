@@ -72,3 +72,29 @@ def test_bridge_tells_the_userscript_how_often_its_checkpoint_decides(tmp_path):
         torch.save({"config": config_to_dict(config), "model": build_policy(config).state_dict()}, path)
         controller = PolicyController(str(path), torch.device("cpu"), deterministic=True)
         assert abs(controller.decision_ms - expected_ms) < 1e-6
+
+
+def test_bridge_forgets_after_a_pause_between_lives(tmp_path, monkeypatch):
+    from slither_gym import bridge
+
+    config = TrainConfig(arena=small_arena_config())
+    path = tmp_path / "memory.pt"
+    torch.save({"config": config_to_dict(config), "model": build_policy(config).state_dict()}, path)
+    controller = PolicyController(str(path), torch.device("cpu"), deterministic=True)
+    arena = Arena(config.arena)
+    arena.reset()
+    payload = payload_from_arena(arena)
+    clock = iter([0.0, 0.1, 0.2, 5.0])
+    monkeypatch.setattr(bridge.time, "monotonic", lambda: next(clock))
+
+    def memory_after_one_decision_from(memory):
+        snapshot = snapshot_from_payload(payload, config.game.growth_table_segments, config.game, "cpu")
+        grid, scalars = controller.encoder.encode(snapshot, controller.player_slot)
+        return controller.policy.act(grid[:, 0], scalars[:, 0], memory, deterministic=True)[3]
+
+    first = memory_after_one_decision_from(None)
+    for _ in range(3):
+        controller.decide(payload)
+    assert not torch.allclose(controller.memory[1], first[1])  # memory carries on within a life
+    controller.decide(payload)  # after a 4.8 s pause: a new life, starting from fresh memory
+    assert torch.allclose(controller.memory[1], first[1])

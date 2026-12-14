@@ -29,7 +29,7 @@ import torch
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import ArenaConfig, ObservationConfig, TrainConfig
 from slither_gym.env import SelfPlayArena
-from slither_gym.network import ActorCritic
+from slither_gym.network import ActorCritic, Memory, forget
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import DecisionEvents, Snapshot
 
@@ -91,6 +91,7 @@ def play_match(contestants: list[Contestant], snakes_each: int, settings: Gauntl
     slots = torch.arange(len(contestants) * snakes_each, device=device).view(len(contestants), snakes_each)
     tally = _Tally(len(contestants), snakes_each, env.config.snakes_per_world, device)
     chosen: list[torch.Tensor] = [torch.empty(0)] * len(contestants)
+    memories = [contestant.policy.initial_memory(settings.worlds * snakes_each, device) for contestant in contestants]
 
     env.reset()
     with torch.no_grad():
@@ -99,11 +100,14 @@ def play_match(contestants: list[Contestant], snakes_each: int, settings: Gauntl
             deciding = [step % period == 0 for period in periods]
             for index, (contestant, encoder, contestant_slots) in enumerate(zip(contestants, encoders, slots)):
                 if deciding[index]:
-                    chosen[index] = _choose_actions(contestant, encoder, snapshot, contestant_slots,
-                                                    settings.deterministic)
+                    chosen[index], memories[index] = _choose_actions(
+                        contestant, encoder, snapshot, contestant_slots, memories[index], settings.deterministic
+                    )
             tally.record_scores(snapshot.score, snapshot.alive)
             deciding_slots = torch.tensor(deciding, device=device).repeat_interleave(snakes_each)
             outcome = env.advance(torch.cat(chosen, dim=1), deciding_slots)
+            for index, contestant_slots in enumerate(slots):
+                memories[index] = forget(memories[index], outcome.events.died[:, contestant_slots].flatten())
             tally.record_events(outcome.events)
     return tally.result([contestant.name for contestant in contestants], tick_seconds)
 
@@ -213,13 +217,14 @@ class _Tally:
 
 
 def _choose_actions(contestant: Contestant, encoder: ObservationEncoder, snapshot: Snapshot,
-                    slots: torch.Tensor, deterministic: bool) -> torch.Tensor:
+                    slots: torch.Tensor, memory: Memory | None, deterministic: bool):
     grid, scalars = encoder.encode(snapshot, slots)
     worlds = grid.shape[0]
     device = grid.device
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
-        actions, _, _ = contestant.policy.act(grid.flatten(0, 1), scalars.flatten(0, 1), deterministic=deterministic)
-    return actions.view(worlds, slots.numel(), 2)
+        actions, _, _, memory = contestant.policy.act(grid.flatten(0, 1), scalars.flatten(0, 1), memory,
+                                                      deterministic=deterministic)
+    return actions.view(worlds, slots.numel(), 2), memory
 
 
 def _match_config(policy_snakes: int, settings: GauntletSettings) -> TrainConfig:
