@@ -23,7 +23,7 @@ def quiet_events(env: SelfPlayArena) -> DecisionEvents:
     shape = env.arena.score.shape
     return DecisionEvents(
         died=torch.zeros(shape, dtype=torch.bool), kills=torch.zeros(shape), score_gain=torch.zeros(shape),
-        score_at_death=torch.zeros(shape), killed_by=torch.full(shape, NOT_KILLED),
+        corpse_eaten=torch.zeros(shape), score_at_death=torch.zeros(shape), killed_by=torch.full(shape, NOT_KILLED),
     )
 
 
@@ -73,3 +73,44 @@ def test_lives_record_the_score_of_their_prey():
     env.life_prey_score += env._credit_to_killers(events, events.score_at_death)
     assert env.life_prey_score[0, 0].item() == pytest.approx(350.0)
     assert env.life_prey_score[0, 1].item() == 0.0
+
+
+def test_eating_a_corpse_pays_on_top_of_growth():
+    env = make_env()
+    events = quiet_events(env)
+    env.arena.score[0, 0], events.score_gain[0, 0] = 1000.0, 500.0
+    env.arena.score[0, 1], events.score_gain[0, 1] = 1000.0, 500.0
+    events.corpse_eaten[0, 0] = 500.0
+    reward = env._reward(events)[0]
+    assert reward[0].item() - reward[1].item() == pytest.approx(REWARD.corpse_food_per_score * 500.0, rel=1e-5)
+
+
+def test_only_dead_snakes_food_counts_as_corpse():
+    env = make_env()
+    arena = env.arena
+    arena.boosting[0, 1] = True
+    arena.boost_food_debt[0, 1] = 100.0
+    arena._pay_boost_cost(arena.body_points()[0])
+    died = torch.zeros_like(arena.alive)
+    died[0, 2] = True
+    body_xy, body_valid = arena.body_points()
+    arena._turn_into_food(died, body_xy, body_valid)
+
+    corpse_value = (arena.food_value * arena.food_alive * arena.food_from_corpse).sum().item()
+    dynamic_value = (arena.food_value * arena.food_alive)[:, arena.config.natural_food_slots:].sum().item()
+    assert corpse_value == pytest.approx(arena.config.death_food_fraction * arena.score[0, 2].item(), rel=1e-4)
+    assert dynamic_value > corpse_value  # the boost trail is there too, but isn't corpse food
+
+
+def test_eating_corpse_food_is_counted():
+    env = make_env()
+    arena = env.arena
+    died = torch.zeros_like(arena.alive)
+    died[0, 2] = True
+    body_xy, body_valid = arena.body_points()
+    arena._turn_into_food(died, body_xy, body_valid)
+    pellet = int((arena.food_alive & arena.food_from_corpse)[0].nonzero()[0])
+    arena.head_xy[0, 0] = arena.food_xy[0, pellet]
+    arena.corpse_eaten = torch.zeros_like(arena.score)
+    arena._eat_food()
+    assert arena.corpse_eaten[0, 0].item() >= arena.food_value[0, pellet].item() > 0

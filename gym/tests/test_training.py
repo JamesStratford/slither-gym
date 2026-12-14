@@ -44,7 +44,7 @@ def test_death_is_penalised_more_for_bigger_snakes():
     zeros = torch.zeros_like(env.arena.score)
 
     def reward_for_death_at(score: float) -> float:
-        events = DecisionEvents(died=died, kills=zeros, score_gain=zeros,
+        events = DecisionEvents(died=died, kills=zeros, score_gain=zeros, corpse_eaten=zeros,
                                 score_at_death=torch.full_like(zeros, score),
                                 killed_by=torch.full_like(zeros, BORDER, dtype=torch.long))
         return env._reward(events)[0, 0].item()
