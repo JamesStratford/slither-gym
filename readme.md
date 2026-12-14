@@ -50,8 +50,12 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 - **Action**: `MultiDiscrete([9, 2])`: a heading offset of 0, ±π/16, ±π/8, ±π/4 or ±π/2 from
   the current heading, and boost on/off. The snake turns toward the target at its size-limited
   turn rate, the same as steering at the cursor in the real game.
-- **Reward**: `0.01 × Δscore` (boosting costs score) `+ 0.5` per kill, minus
-  `1 + 0.5·ln(score/10)` on death, so losing a big snake hurts more.
+- **Reward** (tuned for a predator, `--reward.*`): growth pays `ln(new score / old score)`,
+  so doubling is worth the same at any size and getting huge stops paying. A kill pays
+  `1 + 0.5·ln(victim score/10)`: 1 for a fresh snake, 3.3 for a 1,000-score one. Death costs
+  `1 + 0.25·ln(score/10)`, gentle enough that a big snake still takes the risks hunting needs.
+  Training logs `episode/prey_score` (total score of the snakes a life killed), and the
+  gauntlet reports it per 1,000 decisions.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
   it spawns: a strategy plus randomised caution and boldness. Strategies

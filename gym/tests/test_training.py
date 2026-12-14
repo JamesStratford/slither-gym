@@ -5,7 +5,7 @@ import torch
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import ObservationConfig, PPOConfig, TrainConfig
 from slither_gym.env import NUM_TURNS, SelfPlayArena
-from slither_gym.sim import DecisionEvents
+from slither_gym.sim import BORDER, DecisionEvents
 from slither_gym.train import PPOTrainer
 
 from conftest import small_arena_config
@@ -45,7 +45,8 @@ def test_death_is_penalised_more_for_bigger_snakes():
 
     def reward_for_death_at(score: float) -> float:
         events = DecisionEvents(died=died, kills=zeros, score_gain=zeros,
-                                score_at_death=torch.full_like(zeros, score), killed_by=zeros.long())
+                                score_at_death=torch.full_like(zeros, score),
+                                killed_by=torch.full_like(zeros, BORDER, dtype=torch.long))
         return env._reward(events)[0, 0].item()
 
     assert reward_for_death_at(1000.0) < reward_for_death_at(10.0) < 0

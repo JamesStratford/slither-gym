@@ -62,6 +62,7 @@ class ContestantResult:
     score_held: float  # mean score of its snakes over every decision: the headline number
     score_at_death: float
     kills_per_1k: float
+    prey_score_per_1k: float  # total score of the snakes it killed: what a predator maximises
     deaths_per_1k: float
     elo: float
 
@@ -135,11 +136,12 @@ def bradley_terry_elo(wins: torch.Tensor, anchor: int, prior: float = 0.5, itera
 def print_results(title: str, results: list[ContestantResult]) -> None:
     width = max(len(result.name) for result in results)
     print(f"\n{title}")
-    print(f"  {'checkpoint':<{width}}  {'score held':>10}  {'at death':>9}  {'kills/1k':>8}  "
+    print(f"  {'checkpoint':<{width}}  {'score held':>10}  {'at death':>9}  {'kills/1k':>8}  {'prey/1k':>8}  "
           f"{'deaths/1k':>9}  {'elo':>6}")
     for result in results:
         print(f"  {result.name:<{width}}  {result.score_held:10.0f}  {result.score_at_death:9.0f}  "
-              f"{result.kills_per_1k:8.2f}  {result.deaths_per_1k:9.2f}  {result.elo:6.0f}", flush=True)
+              f"{result.kills_per_1k:8.2f}  {result.prey_score_per_1k:8.0f}  {result.deaths_per_1k:9.2f}  "
+              f"{result.elo:6.0f}", flush=True)
 
 
 class _Tally:
@@ -154,7 +156,7 @@ class _Tally:
         )
         zeros = lambda: torch.zeros(self.teams, device=device)
         self.snake_steps, self.score_sum = zeros(), zeros()
-        self.deaths, self.score_at_death_sum = zeros(), zeros()
+        self.deaths, self.score_at_death_sum, self.prey_score = zeros(), zeros(), zeros()
         self.kills = torch.zeros(self.teams, self.teams, device=device)
 
     def record_scores(self, score: torch.Tensor, alive: torch.Tensor) -> None:
@@ -169,6 +171,8 @@ class _Tally:
         killer_team = self.team_of_slot[events.killed_by.clamp_min(0)]
         pair = killer_team * self.teams + self.team_of_slot.expand_as(killer_team)
         self.kills += torch.bincount(pair.flatten(), killed.flatten(), self.teams**2).view(self.teams, self.teams)
+        prey = (events.score_at_death * killed).flatten()
+        self.prey_score += torch.bincount(killer_team.flatten(), prey, self.teams)
 
     def _per_team(self, values: torch.Tensor) -> torch.Tensor:
         team = self.team_of_slot.expand_as(values)
@@ -180,9 +184,10 @@ class _Tally:
         per_1k = lambda counts: (1000.0 * counts / snake_steps).tolist()
         score_held = (self.score_sum / snake_steps).tolist()
         score_at_death = (self.score_at_death_sum / self.deaths.clamp_min(1.0)).tolist()
-        kills, deaths = per_1k(self.kills.sum(1)), per_1k(self.deaths)
+        kills, prey, deaths = per_1k(self.kills.sum(1)), per_1k(self.prey_score), per_1k(self.deaths)
         contestants = [
-            ContestantResult(name, score_held[team], score_at_death[team], kills[team], deaths[team], elo[team])
+            ContestantResult(name, score_held[team], score_at_death[team], kills[team], prey[team], deaths[team],
+                             elo[team])
             for team, name in enumerate(names)
         ]
         return MatchResult(contestants, self.kills.tolist())

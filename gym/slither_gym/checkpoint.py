@@ -11,7 +11,10 @@ from slither_gym.observation import observation_channels
 
 # Fields added after checkpoints already existed, with the value that reproduces what those
 # checkpoints were trained with (new runs get the dataclass default instead).
-_LEGACY_DEFAULTS = {"observation": {"fine_view_radius": 0.0}}
+_LEGACY_DEFAULTS = {
+    "observation": {"fine_view_radius": 0.0},
+    "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0},
+}
 
 
 def config_from_dict(data: dict) -> TrainConfig:

@@ -86,10 +86,21 @@ class ObservationConfig:
 
 @dataclass
 class RewardConfig:
-    growth_per_score: float = 0.01
+    """Tuned for a predator: kills, especially of big snakes, are worth more than getting big.
+
+    Growth pays on a log scale, so doubling from 20 to 40 is worth the same as from 2,000 to
+    4,000: growing matters early, then stops paying for itself. A kill is worth
+    `kill_bonus + kill_bonus_per_log_victim_score * ln(victim score / start score)`:
+    about 1 for a fresh snake and 3.3 for a 1,000-score one. The death penalty grows only
+    gently with size, so a big snake still takes the risks hunting needs.
+    """
+
+    growth_per_score: float = 0.0
+    growth_per_log_score: float = 1.0
     death_base: float = 1.0
-    death_per_log_score: float = 0.5
-    kill_bonus: float = 0.5
+    death_per_log_score: float = 0.25
+    kill_bonus: float = 1.0
+    kill_bonus_per_log_victim_score: float = 0.5
     alive_bonus: float = 0.0
 
 
