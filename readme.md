@@ -40,7 +40,7 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 ## Environment
 
 - **Observation**: egocentric 16×64×64 grid that rotates with the snake, so "ahead" is
-  always up. It stacks two views of the same six channels: a coarse one (radius 1000) to
+  always up. It stacks two views of the same eight channels: a coarse one (radius 1000) to
   plan with and a fine one (radius 300, ~9 units per cell) that resolves the gaps between
   bodies, which matter when dodging, cutting off and coiling. Both widen as the snake grows,
   like the game's camera. Channels: food, other bodies (thickness), other heads (boosting or
