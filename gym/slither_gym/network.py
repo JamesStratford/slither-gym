@@ -60,7 +60,8 @@ class ActorCritic(nn.Module):
             self.boost_head.bias.copy_(torch.tensor([1.5, -1.5]))
 
     def forward(self, grid: torch.Tensor, scalars: torch.Tensor):
-        image = grid.float() / 255.0
+        # channels_last to match the weights: avoids layout conversions and cuts activation memory.
+        image = (grid.float() / 255.0).contiguous(memory_format=torch.channels_last)
         features = torch.cat((self.cnn(image), self.scalar_encoder(scalars.float())), dim=-1)
         hidden = self.torso(features)
         return self.turn_head(hidden).float(), self.boost_head(hidden).float(), self.value_head(hidden).squeeze(-1).float()
@@ -68,7 +69,7 @@ class ActorCritic(nn.Module):
     def act(self, grid: torch.Tensor, scalars: torch.Tensor, deterministic: bool = False):
         """Sample actions (N, 2) with their log-probs and value estimates."""
         turn_logits, boost_logits, value = self(grid, scalars)
-        turn_dist, boost_dist = Categorical(logits=turn_logits), Categorical(logits=boost_logits)
+        turn_dist, boost_dist = _categorical(turn_logits), _categorical(boost_logits)
         if deterministic:
             turn, boost = turn_logits.argmax(-1), boost_logits.argmax(-1)
         else:
@@ -79,7 +80,12 @@ class ActorCritic(nn.Module):
     def evaluate(self, grid: torch.Tensor, scalars: torch.Tensor, actions: torch.Tensor):
         """Log-prob, entropy and value for given actions (N, 2)."""
         turn_logits, boost_logits, value = self(grid, scalars)
-        turn_dist, boost_dist = Categorical(logits=turn_logits), Categorical(logits=boost_logits)
+        turn_dist, boost_dist = _categorical(turn_logits), _categorical(boost_logits)
         log_prob = turn_dist.log_prob(actions[:, 0]) + boost_dist.log_prob(actions[:, 1])
         entropy = turn_dist.entropy() + boost_dist.entropy()
         return log_prob, entropy, value
+
+
+def _categorical(logits: torch.Tensor) -> Categorical:
+    # Argument validation runs a data-dependent check that breaks compiled graphs and syncs the GPU.
+    return Categorical(logits=logits, validate_args=False)

@@ -53,7 +53,7 @@ def test_death_is_penalised_more_for_bigger_snakes():
 
 def test_ppo_trains_saves_and_reloads(tmp_path):
     torch.manual_seed(0)
-    trainer = PPOTrainer(tiny_config(), tmp_path, torch.device("cpu"), compile_env=False)
+    trainer = PPOTrainer(tiny_config(), tmp_path, torch.device("cpu"), compile=False)
     before = [p.detach().clone() for p in trainer.policy.parameters()]
     trainer.train()
     assert trainer.update == trainer.num_updates == 4
@@ -69,10 +69,10 @@ def test_ppo_trains_saves_and_reloads(tmp_path):
 
 def test_resume_continues_from_saved_update(tmp_path):
     config = tiny_config()
-    first = PPOTrainer(config, tmp_path, torch.device("cpu"), compile_env=False)
+    first = PPOTrainer(config, tmp_path, torch.device("cpu"), compile=False)
     first.train()
     longer = replace(config, ppo=replace(config.ppo, total_steps=config.ppo.total_steps * 2))
-    second = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile_env=False)
+    second = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
     second.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
     assert second.update == 4
     second.train()

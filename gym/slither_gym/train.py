@@ -131,19 +131,26 @@ class Rollout:
 
 
 class PPOTrainer:
-    def __init__(self, config: TrainConfig, run_dir: Path, device: torch.device, compile_env: bool):
+    def __init__(self, config: TrainConfig, run_dir: Path, device: torch.device, compile: bool):
         self.config = config
         self.ppo = config.ppo
         self.run_dir = run_dir
         self.device = device
 
-        self.env = SelfPlayArena(config, device, compile=compile_env)
+        self.env = SelfPlayArena(config, device, compile=compile)
         self.learners_per_world = config.arena.learner_snakes_per_world
         self.num_agents = config.arena.num_worlds * self.learners_per_world
 
         self.policy = build_policy(config).to(device).to(memory_format=torch.channels_last)
         self.opponent = copy.deepcopy(self.policy).eval()
-        self.optimizer = torch.optim.Adam(self.policy.parameters(), lr=self.ppo.learning_rate, eps=1e-5)
+        self.optimizer = torch.optim.Adam(
+            self.policy.parameters(), lr=self.ppo.learning_rate, eps=1e-5, fused=device.type == "cuda"
+        )
+        # Static shapes: each batch size (learners, opponents, minibatch) gets specialised kernels.
+        maybe_compile = (lambda fn: torch.compile(fn, dynamic=False)) if compile else (lambda fn: fn)
+        self._policy_act = maybe_compile(self.policy.act)
+        self._policy_evaluate = maybe_compile(self.policy.evaluate)
+        self._opponent_act = maybe_compile(self.opponent.act)
         self.opponent_pool = OpponentPool(self.ppo.opponent_pool_size)
         self.opponent_pool.add(self.policy)
         self.reward_scaler = RewardScaler(self.num_agents, self.ppo.gamma, device)
@@ -225,7 +232,7 @@ class PPOTrainer:
         for step in range(self.ppo.rollout_length):
             learner_obs = observation.slots(0, learners).flatten()
             with _autocast(self.device):
-                actions, log_probs, values = self.policy.act(learner_obs.grid, learner_obs.scalars)
+                actions, log_probs, values = self._policy_act(learner_obs.grid, learner_obs.scalars)
                 all_actions = self._with_opponent_actions(actions, observation)
             next_observation, reward, done, stats = self.env.step(all_actions)
 
@@ -245,7 +252,7 @@ class PPOTrainer:
 
         learner_obs = observation.slots(0, learners).flatten()
         with _autocast(self.device):
-            _, _, last_value = self.policy.act(learner_obs.grid, learner_obs.scalars)
+            _, _, last_value = self._policy_act(learner_obs.grid, learner_obs.scalars)
         self._compute_advantages(rollout, last_value)
         return rollout, observation
 
@@ -256,7 +263,7 @@ class PPOTrainer:
         if opponents == 0:
             return learner_actions
         opponent_obs = observation.slots(learners, learners + opponents).flatten()
-        opponent_actions, _, _ = self.opponent.act(opponent_obs.grid, opponent_obs.scalars)
+        opponent_actions, _, _ = self._opponent_act(opponent_obs.grid, opponent_obs.scalars)
         return torch.cat((learner_actions, opponent_actions.view(worlds, opponents, 2)), dim=1)
 
     def _compute_advantages(self, rollout: Rollout, last_value: torch.Tensor) -> None:
@@ -307,7 +314,7 @@ class PPOTrainer:
     def _optimize_minibatch(self, grid, scalars, actions, old_log_probs, old_values, advantages, returns):
         ppo = self.ppo
         with _autocast(self.device):
-            log_probs, entropy, values = self.policy.evaluate(grid, scalars, actions)
+            log_probs, entropy, values = self._policy_evaluate(grid, scalars, actions)
         advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
         log_ratio = log_probs - old_log_probs
         ratio = log_ratio.exp()
@@ -358,7 +365,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--runs-dir", default="runs")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--resume", type=Path, help="checkpoint to continue from (its config is the base)")
-    parser.add_argument("--no-compile", action="store_true", help="run the simulator eagerly (slower)")
+    parser.add_argument("--no-compile", action="store_true", help="run the simulator and network eagerly (slower)")
     add_config_arguments(parser)
     args = parser.parse_args(argv)
 
@@ -375,7 +382,7 @@ def main(argv: list[str] | None = None) -> None:
 
     device = torch.device(args.device)
     trainer = PPOTrainer(config, Path(args.runs_dir) / args.run_name, device,
-                         compile_env=device.type == "cuda" and not args.no_compile)
+                         compile=device.type == "cuda" and not args.no_compile)
     if args.resume:
         trainer.load_checkpoint(args.resume)
     print(f"{trainer.num_agents} learner agents, {trainer.steps_per_update} samples/update, "

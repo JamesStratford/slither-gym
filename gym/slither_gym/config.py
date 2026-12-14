@@ -94,7 +94,9 @@ class RewardConfig:
 class PPOConfig:
     total_steps: int = 2_000_000_000
     rollout_length: int = 64
-    epochs: int = 3
+    # 2 rather than 3: the simulator makes fresh samples cheap, so reusing each batch less
+    # trains faster per wall-clock hour.
+    epochs: int = 2
     minibatch_size: int = 4096
     learning_rate: float = 3e-4
     anneal_lr: bool = True
