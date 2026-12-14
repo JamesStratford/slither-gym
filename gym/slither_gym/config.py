@@ -88,6 +88,13 @@ class ObservationConfig:
 
 
 @dataclass
+class NetworkConfig:
+    # LSTM memory beside the torso (0 for none): lets the policy track snakes that leave view,
+    # see turning from one decision to the next, and keep to a plan such as an encirclement.
+    memory_size: int = 256
+
+
+@dataclass
 class RewardConfig:
     """Tuned for a predator: kills, especially of big snakes, are worth more than getting big.
 
@@ -132,9 +139,19 @@ class PPOConfig:
     max_grad_norm: float = 0.5
     normalize_rewards: bool = True
 
-    snapshot_interval: int = 25  # updates between adding the learner to the opponent pool
-    opponent_refresh_interval: int = 10
-    opponent_pool_size: int = 20
+    # Opponent league: frozen past policies play the opponent slots. The recent pool follows the
+    # learner closely; the archive keeps one snapshot per `archive_interval` updates for the
+    # whole run, so the learner keeps beating the styles it beat before.
+    snapshot_interval: int = 25  # updates between adding the learner to the recent pool
+    opponent_pool_size: int = 20  # recent snapshots kept
+    archive_interval: int = 250
+    archive_size: int = 40
+    opponent_refresh_interval: int = 10  # updates between choosing new opponents
+    # Worlds are split into this many groups, each playing a different opponent at once.
+    opponent_groups: int = 4
+    # The share of opponent picks made uniformly from the recent pool; the rest favour the
+    # snapshots the learner beats least often (prioritised fictitious self-play).
+    recent_opponent_fraction: float = 0.25
     checkpoint_interval: int = 100
     seed: int = 1
 
@@ -144,5 +161,6 @@ class TrainConfig:
     game: GameConstants = field(default_factory=GameConstants)
     arena: ArenaConfig = field(default_factory=ArenaConfig)
     observation: ObservationConfig = field(default_factory=ObservationConfig)
+    network: NetworkConfig = field(default_factory=NetworkConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)

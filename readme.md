@@ -66,7 +66,11 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   `episode/prey_score` (total score of the snakes a life killed) and `episode/corpse_eaten`,
   and the gauntlet reports prey score per minute.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
-  policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
+  policies from the league) and scripted bots. The league keeps recent snapshots (one per
+  25 updates) and an archive across the whole run (one per 250); worlds are split into four
+  groups that each play a different snapshot, chosen mostly by how often it still beats the
+  learner (prioritised fictitious self-play). It's saved as `checkpoints/league.pt`, so it
+  survives restarts. Each bot gets a random personality when
   it spawns: a strategy plus randomised caution and boldness. Strategies
   (`--arena.bot_strategy_weights`):
   - **forager**: eats the best food nearby
@@ -84,6 +88,12 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 PPO written for this setup (`train.py`): rollouts, GAE and updates stay on the GPU,
 observations are stored as uint8, the network is an IMPALA-style ResNet run in bf16, and
 the simulator and encoder are fused with `torch.compile`.
+
+The network has an LSTM memory (`--network.memory_size`, 256 by default, 0 for none) beside
+its torso, so it can track snakes that leave view and keep to a plan. Minibatches then hold
+whole learner rollouts, which the LSTM replays in order from the memory each learner had at
+the start. Resuming a memoryless checkpoint adds the LSTM with a zero output layer, so the
+policy starts out playing exactly as before.
 
 ## Setup
 
@@ -160,8 +170,10 @@ gym/
     observation.py  egocentric grid encoder (shared by simulator and bridge)
     bots.py         scripted opponents
     env.py          self-play roles, action mapping, rewards
-    network.py      IMPALA-CNN actor-critic
+    network.py      IMPALA-CNN actor-critic with optional LSTM memory
     train.py        PPO trainer
+    league.py       opponent league: recent and archived snapshots, prioritised picks
+    opponents.py    plays the opponent slots, one snapshot per group of worlds
     watch.py        pygame viewer
     bridge.py       websocket server for the real game
     gauntlet.py     checkpoint evaluation and Elo

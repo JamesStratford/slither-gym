@@ -6,7 +6,6 @@
 """
 
 import argparse
-import copy
 import random
 import time
 from dataclasses import dataclass
@@ -22,8 +21,12 @@ from slither_gym.checkpoint import (
 from slither_gym.cli import add_config_arguments, apply_config_arguments
 from slither_gym.config import TrainConfig
 from slither_gym.env import ROLE_NAMES, EpisodeStats, Observation, SelfPlayArena
-from slither_gym.network import ActorCritic
+from slither_gym.league import OpponentLeague
+from slither_gym.network import Memory, forget
 from slither_gym.observation import observation_channels
+from slither_gym.opponents import OpponentPlayers
+
+LEAGUE_FILE = "league.pt"  # beside the checkpoints, so update_*.pt files stay small
 
 
 class RewardScaler:
@@ -56,21 +59,6 @@ class RewardScaler:
 
     def load_state_dict(self, state: dict) -> None:
         self.count, self.mean, self.variance = state["count"], state["mean"], state["variance"]
-
-
-class OpponentPool:
-    """Frozen past policies that the opponent slots play as."""
-
-    def __init__(self, capacity: int):
-        self.capacity = capacity
-        self.snapshots: list[dict] = []
-
-    def add(self, policy: ActorCritic) -> None:
-        self.snapshots.append({key: value.detach().cpu().clone() for key, value in policy.state_dict().items()})
-        self.snapshots = self.snapshots[-self.capacity:]
-
-    def load_random_into(self, opponent: ActorCritic) -> None:
-        opponent.load_state_dict(random.choice(self.snapshots))
 
 
 class EpisodeStatsAccumulator:
@@ -125,6 +113,8 @@ class Rollout:
     values: torch.Tensor
     rewards: torch.Tensor
     dones: torch.Tensor
+    starts: torch.Tensor  # first decision of a new life, where memory resets
+    memory: Memory | None = None  # what each learner remembered before the rollout
     advantages: torch.Tensor | None = None
     returns: torch.Tensor | None = None
 
@@ -135,8 +125,46 @@ class Rollout:
         return cls(
             grid=empty(*grid_shape, dtype=torch.uint8), scalars=empty(*scalar_shape),
             actions=empty(2, dtype=torch.long), log_probs=empty(), values=empty(),
-            rewards=empty(), dones=empty(dtype=torch.bool),
+            rewards=empty(), dones=empty(dtype=torch.bool), starts=empty(dtype=torch.bool),
         )
+
+    def segments(self, sequences: bool) -> "Segments":
+        """Training data cut along dim 1. With `sequences`, each learner's whole rollout is one
+        segment, in order, so memory can be replayed; otherwise every decision is its own."""
+        fields = (self.grid, self.scalars, self.actions, self.starts, self.log_probs, self.values,
+                  self.advantages, self.returns)
+        if sequences:
+            return Segments(*fields, memory=self.memory)
+        return Segments(*(tensor.flatten(0, 1).unsqueeze(0) for tensor in fields), memory=None)
+
+
+@dataclass
+class Segments:
+    """(T, N, ...) tensors: N segments of T consecutive decisions."""
+
+    grid: torch.Tensor
+    scalars: torch.Tensor
+    actions: torch.Tensor
+    starts: torch.Tensor
+    log_probs: torch.Tensor
+    values: torch.Tensor
+    advantages: torch.Tensor
+    returns: torch.Tensor
+    memory: Memory | None
+
+    @property
+    def length(self) -> int:
+        return self.actions.shape[0]
+
+    @property
+    def count(self) -> int:
+        return self.actions.shape[1]
+
+    def select(self, index: torch.Tensor) -> "Segments":
+        memory = None if self.memory is None else (self.memory[0][index], self.memory[1][index])
+        tensors = (self.grid, self.scalars, self.actions, self.starts, self.log_probs, self.values,
+                   self.advantages, self.returns)
+        return Segments(*(tensor[:, index] for tensor in tensors), memory=memory)
 
 
 class PPOTrainer:
@@ -151,7 +179,8 @@ class PPOTrainer:
         self.num_agents = config.arena.num_worlds * self.learners_per_world
 
         self.policy = build_policy(config).to(device).to(memory_format=torch.channels_last)
-        self.opponent = copy.deepcopy(self.policy).eval()
+        self.uses_memory = config.network.memory_size > 0
+        self.learner_memory = self.policy.initial_memory(self.num_agents, device)
         self.optimizer = torch.optim.Adam(
             self.policy.parameters(), lr=self.ppo.learning_rate, eps=1e-5, fused=device.type == "cuda"
         )
@@ -159,9 +188,11 @@ class PPOTrainer:
         maybe_compile = (lambda fn: torch.compile(fn, dynamic=False)) if compile else (lambda fn: fn)
         self._policy_act = maybe_compile(self.policy.act)
         self._policy_evaluate = maybe_compile(self.policy.evaluate)
-        self._opponent_act = maybe_compile(self.opponent.act)
-        self.opponent_pool = OpponentPool(self.ppo.opponent_pool_size)
-        self.opponent_pool.add(self.policy)
+        self.league = OpponentLeague(self.ppo)
+        self.league.add(self.policy, update=0)
+        self.opponents = OpponentPlayers(self.policy, config, device, maybe_compile)
+        self.league_rng = random.Random(self.ppo.seed)
+        self.win_rate_against_league = float("nan")
         self.reward_scaler = RewardScaler(self.num_agents, self.ppo.gamma, device)
         self.episode_stats = EpisodeStatsAccumulator(device)
 
@@ -186,15 +217,50 @@ class PPOTrainer:
 
     def load_checkpoint(self, path: Path) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
-        saved_observation = config_from_dict(checkpoint["config"]).observation
-        if saved_observation != self.config.observation:
-            self._adapt_to_wider_input(checkpoint, saved_observation)
-        self.policy.load_state_dict(checkpoint["model"])
+        saved = config_from_dict(checkpoint["config"])
+        if saved.observation != self.config.observation:
+            self._adapt_to_wider_input(checkpoint, saved.observation)
+        if saved.network.memory_size != self.config.network.memory_size:
+            self._add_memory(checkpoint, saved.network.memory_size)
+        self._load_policy_weights(checkpoint["model"], allow_missing_memory=self._adding_memory(saved))
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.update = checkpoint["update"]
         self.global_step = checkpoint["global_step"]
         self.reward_scaler.load_state_dict(checkpoint["reward_scaler"])
-        self.opponent_pool.add(self.policy)
+        self._load_league(path.parent / LEAGUE_FILE)
+
+    def _load_policy_weights(self, state: dict, allow_missing_memory: bool) -> None:
+        if not allow_missing_memory:
+            self.policy.load_state_dict(state)
+            return
+        missing, unexpected = self.policy.load_state_dict(state, strict=False)
+        if unexpected or any(not key.startswith("memory_") for key in missing):
+            raise RuntimeError(f"checkpoint doesn't fit the policy: missing {missing}, unexpected {unexpected}")
+
+    def _adding_memory(self, saved: TrainConfig) -> bool:
+        return saved.network.memory_size == 0 and self.uses_memory
+
+    def _add_memory(self, checkpoint: dict, saved_memory_size: int) -> None:
+        """Give a memoryless checkpoint this run's LSTM. The LSTM's parameters come after all the
+        others, so the optimizer state carries over by index; theirs starts fresh."""
+        if saved_memory_size:
+            raise ValueError(f"can't resume a checkpoint with memory size {saved_memory_size} at "
+                             f"{self.config.network.memory_size}")
+        optimizer = checkpoint["optimizer"]
+        optimizer["param_groups"][0]["params"] = list(range(len(list(self.policy.parameters()))))
+        print(f"added a {self.config.network.memory_size}-unit memory, starting silent", flush=True)
+
+    def _load_league(self, path: Path) -> None:
+        """Restore the run's league if it fits this policy; otherwise start one from the learner."""
+        self.league = OpponentLeague(self.ppo)
+        if path.exists():
+            self.league.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
+            if self.league.fits(self.policy):
+                print(f"restored a league of {len(self.league.snapshots)} snapshots", flush=True)
+                return
+            print("the saved league doesn't fit this policy's architecture: starting a new one", flush=True)
+            self.league = OpponentLeague(self.ppo)
+        self.league.add(self.policy, self.update)
 
     def _adapt_to_wider_input(self, checkpoint: dict, saved_observation) -> None:
         """Widen a checkpoint's input layer and its Adam moments in place to this run's channels.
@@ -223,7 +289,7 @@ class PPOTrainer:
 
     def train(self) -> None:
         observation = self.env.reset()
-        self.opponent_pool.load_random_into(self.opponent)
+        self.opponents.choose(self.league, self.league_rng)
         while self.update < self.num_updates:
             started = time.perf_counter()
             self._set_learning_rate()
@@ -234,8 +300,8 @@ class PPOTrainer:
             self.global_step += self.steps_per_update
             metrics["time/rollout_s"] = rollout_seconds
             metrics["time/steps_per_second"] = self.steps_per_update / (time.perf_counter() - started)
+            metrics.update(self._manage_opponents())
             self._log(metrics)
-            self._manage_opponents()
             if self.update % self.ppo.checkpoint_interval == 0:
                 self._save_periodic_checkpoint()
         self._save_periodic_checkpoint()
@@ -246,16 +312,22 @@ class PPOTrainer:
         for group in self.optimizer.param_groups:
             group["lr"] = self.ppo.learning_rate * fraction_left
 
-    def _manage_opponents(self) -> None:
+    def _manage_opponents(self) -> dict[str, float]:
         if self.update % self.ppo.snapshot_interval == 0:
-            self.opponent_pool.add(self.policy)
-        if self.update % self.ppo.opponent_refresh_interval == 0:
-            self.opponent_pool.load_random_into(self.opponent)
+            self.league.add(self.policy, self.update)
+        if self.update % self.ppo.opponent_refresh_interval:
+            return {}
+        win_rate = self.opponents.choose(self.league, self.league_rng)
+        metrics = {"league/snapshots": float(len(self.league.snapshots))}
+        if win_rate is not None:
+            metrics["league/win_rate"] = self.win_rate_against_league = win_rate
+        return metrics
 
     def _save_periodic_checkpoint(self) -> None:
         checkpoints = self.run_dir / "checkpoints"
         self.save_checkpoint(checkpoints / "latest.pt")
         self.save_checkpoint(checkpoints / f"update_{self.update:06d}.pt")
+        torch.save(self.league.state_dict(), checkpoints / LEAGUE_FILE)
 
     # ------------------------------------------------------------------ rollout
 
@@ -263,16 +335,24 @@ class PPOTrainer:
     def _collect_rollout(self, observation: Observation) -> tuple[Rollout, Observation]:
         learners = self.learners_per_world
         rollout = Rollout.allocate(self.ppo.rollout_length, self.num_agents, observation, self.device)
+        rollout.memory = _detached_copy(self.learner_memory)
         self.policy.eval()
         for step in range(self.ppo.rollout_length):
             learner_obs = observation.slots(0, learners).flatten()
             with _autocast(self.device):
-                actions, log_probs, values = self._policy_act(learner_obs.grid, learner_obs.scalars)
+                actions, log_probs, values, self.learner_memory = self._policy_act(
+                    learner_obs.grid, learner_obs.scalars, self.learner_memory
+                )
                 all_actions = self._with_opponent_actions(actions, observation)
-            next_observation, reward, done, stats = self.env.step(all_actions)
+            outcome = self.env.advance(all_actions)
+            self.opponents.observe(outcome.events)
+            next_observation, reward, done, stats = self.env.observe(), outcome.reward, outcome.events.died, outcome.stats
 
             learner_reward = reward[:, :learners].flatten()
             learner_done = done[:, :learners].flatten()
+            self.learner_memory = forget(self.learner_memory, learner_done)
+            if step + 1 < self.ppo.rollout_length:
+                rollout.starts[step + 1] = learner_done
             rollout.grid[step] = learner_obs.grid
             rollout.scalars[step] = learner_obs.scalars
             rollout.actions[step] = actions
@@ -287,19 +367,16 @@ class PPOTrainer:
 
         learner_obs = observation.slots(0, learners).flatten()
         with _autocast(self.device):
-            _, _, last_value = self._policy_act(learner_obs.grid, learner_obs.scalars)
+            _, _, last_value, _ = self._policy_act(learner_obs.grid, learner_obs.scalars, self.learner_memory)
         self._compute_advantages(rollout, last_value)
         return rollout, observation
 
     def _with_opponent_actions(self, learner_actions: torch.Tensor, observation: Observation) -> torch.Tensor:
         worlds, learners = self.config.arena.num_worlds, self.learners_per_world
         learner_actions = learner_actions.view(worlds, learners, 2)
-        opponents = self.config.arena.opponent_snakes_per_world
-        if opponents == 0:
+        if self.config.arena.opponent_snakes_per_world == 0:
             return learner_actions
-        opponent_obs = observation.slots(learners, learners + opponents).flatten()
-        opponent_actions, _, _ = self._opponent_act(opponent_obs.grid, opponent_obs.scalars)
-        return torch.cat((learner_actions, opponent_actions.view(worlds, opponents, 2)), dim=1)
+        return torch.cat((learner_actions, self.opponents.act(observation)), dim=1)
 
     def _compute_advantages(self, rollout: Rollout, last_value: torch.Tensor) -> None:
         gamma, gae_lambda = self.ppo.gamma, self.ppo.gae_lambda
@@ -319,23 +396,20 @@ class PPOTrainer:
 
     def _optimize(self, rollout: Rollout) -> dict[str, float]:
         self.policy.train()
-        flat = lambda tensor: tensor.flatten(0, 1)
-        grid, scalars, actions = flat(rollout.grid), flat(rollout.scalars), flat(rollout.actions)
-        old_log_probs, old_values = flat(rollout.log_probs), flat(rollout.values)
-        advantages, returns = flat(rollout.advantages), flat(rollout.returns)
+        # With memory, minibatches hold whole learner rollouts so the LSTM replays them in order.
+        segments = rollout.segments(sequences=self.uses_memory)
+        segments_per_batch = max(1, self.ppo.minibatch_size // segments.length)
 
         totals = torch.zeros(6, device=self.device)
         minibatches = 0
         for _ in range(self.ppo.epochs):
-            order = torch.randperm(grid.shape[0], device=self.device)
-            for batch in order.split(self.ppo.minibatch_size):
-                totals += self._optimize_minibatch(
-                    grid[batch], scalars[batch], actions[batch], old_log_probs[batch],
-                    old_values[batch], advantages[batch], returns[batch],
-                )
+            order = torch.randperm(segments.count, device=self.device)
+            for batch in order.split(segments_per_batch):
+                totals += self._optimize_minibatch(segments.select(batch))
                 minibatches += 1
 
         policy_loss, value_loss, entropy, approx_kl, clip_fraction, grad_norm = (totals / minibatches).tolist()
+        returns, old_values = rollout.returns, rollout.values
         explained_variance = 1.0 - (returns - old_values).var() / returns.var().clamp_min(1e-8)
         return {
             "loss/policy": policy_loss, "loss/value": value_loss, "loss/entropy": entropy,
@@ -346,11 +420,14 @@ class PPOTrainer:
             "lr": self.optimizer.param_groups[0]["lr"],
         }
 
-    def _optimize_minibatch(self, grid, scalars, actions, old_log_probs, old_values, advantages, returns):
+    def _optimize_minibatch(self, batch: Segments):
         ppo = self.ppo
         with _autocast(self.device):
-            log_probs, entropy, values = self._policy_evaluate(grid, scalars, actions)
-        advantages = (advantages - advantages.mean()) / (advantages.std() + 1e-8)
+            log_probs, entropy, values = self._policy_evaluate(
+                batch.grid, batch.scalars, batch.actions, batch.starts, batch.memory
+            )
+        old_log_probs, old_values, returns = batch.log_probs, batch.values, batch.returns
+        advantages = (batch.advantages - batch.advantages.mean()) / (batch.advantages.std() + 1e-8)
         log_ratio = log_probs - old_log_probs
         ratio = log_ratio.exp()
         policy_loss = torch.max(
@@ -385,9 +462,13 @@ class PPOTrainer:
             f"best {metrics['episode/best_score']:7.0f} | len {metrics['episode/length']:6.1f} | "
             f"kills {metrics['episode/kills']:.3f} prey {metrics['episode/prey_score']:6.0f} corpse {metrics['episode/corpse_eaten']:5.0f} | boost {metrics['rollout/boost_rate']:.2f} | "
             f"ent {metrics['loss/entropy']:.2f} kl {metrics['loss/approx_kl']:.4f} "
-            f"ev {metrics['loss/explained_variance']:.2f}",
+            f"ev {metrics['loss/explained_variance']:.2f} | vs league {self.win_rate_against_league:.0%}",
             flush=True,
         )
+
+
+def _detached_copy(memory: Memory | None) -> Memory | None:
+    return None if memory is None else (memory[0].detach().float().clone(), memory[1].detach().float().clone())
 
 
 def _autocast(device: torch.device):

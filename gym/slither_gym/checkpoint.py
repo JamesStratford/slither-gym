@@ -5,7 +5,9 @@ from pathlib import Path
 
 import torch
 
-from slither_gym.config import ArenaConfig, GameConstants, ObservationConfig, PPOConfig, RewardConfig, TrainConfig
+from slither_gym.config import (
+    ArenaConfig, GameConstants, NetworkConfig, ObservationConfig, PPOConfig, RewardConfig, TrainConfig,
+)
 from slither_gym.network import ActorCritic
 from slither_gym.observation import channels_per_view, num_views, observation_channels
 
@@ -15,6 +17,7 @@ INPUT_WEIGHT = "cnn.0.conv.weight"  # the only weight whose shape depends on the
 # checkpoints were trained with (new runs get the dataclass default instead).
 _LEGACY_DEFAULTS = {
     "observation": {"fine_view_radius": 0.0, "motion_channels": False},
+    "network": {"memory_size": 0},
     "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0, "corpse_food_per_score": 0.0},
 }
 
@@ -28,6 +31,7 @@ def config_from_dict(data: dict) -> TrainConfig:
         game=GameConstants(**section("game")),
         arena=ArenaConfig(**section("arena")),
         observation=ObservationConfig(**section("observation")),
+        network=NetworkConfig(**section("network")),
         reward=RewardConfig(**section("reward")),
         ppo=PPOConfig(**section("ppo")),
     )
@@ -38,7 +42,8 @@ def config_to_dict(config: TrainConfig) -> dict:
 
 
 def build_policy(config: TrainConfig) -> ActorCritic:
-    return ActorCritic(config.observation.grid_size, observation_channels(config.observation))
+    return ActorCritic(config.observation.grid_size, observation_channels(config.observation),
+                       memory_size=config.network.memory_size)
 
 
 def input_channel_map(saved: ObservationConfig, wanted: ObservationConfig) -> list[int]:

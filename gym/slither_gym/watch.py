@@ -17,6 +17,7 @@ from slither_gym.bots import STRATEGY_NAMES
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import TrainConfig
 from slither_gym.env import SelfPlayArena
+from slither_gym.network import forget
 from slither_gym.observation import channels_per_view
 from slither_gym.sim import Snapshot
 
@@ -36,6 +37,8 @@ class Viewer:
         self.env = env
         self.policy = policy
         self.device = device
+        slots = env.policy_slots.numel()
+        self.memory = policy.initial_memory(slots, device) if policy is not None else None
         self.decisions_per_second = decisions_per_second
         self.followed = 0
         self.paused = False
@@ -83,9 +86,11 @@ class Viewer:
             actions = torch.zeros(1, slots, 2, dtype=torch.long, device=self.device)
         else:
             flat = observation.flatten()
-            actions, _, _ = self.policy.act(flat.grid, flat.scalars, deterministic=self.deterministic)
+            actions, _, _, self.memory = self.policy.act(flat.grid, flat.scalars, self.memory,
+                                                         deterministic=self.deterministic)
             actions = actions.view(1, slots, 2)
-        observation, _, _, _ = self.env.step(actions)
+        observation, _, done, _ = self.env.step(actions)
+        self.memory = forget(self.memory, done[0, :slots])
         return observation
 
     # ------------------------------------------------------------------ drawing
