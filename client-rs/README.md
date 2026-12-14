@@ -20,6 +20,10 @@ game server ──ws──▶ browser (official client + relay.user.js) ──ws
 
 ## Running it
 
+The quickest path needs no browser setup: pass `--browser` and the client launches Chrome itself
+(see [Without the userscript](#without-the-userscript-browser)). The manual route below instead uses
+a browser you drive yourself.
+
 1. Install `userscript/relay.user.js` in Tampermonkey or Violentmonkey, and **disable
    `gym/client/script.js`**: both scripts steer.
 2. Start the client:
@@ -49,7 +53,28 @@ For example `scripts\play.cmd ..\gym\runs\predator-5\checkpoints\latest.pt --dev
 scripts look for `gym\` next to `client-rs\`; set `SLITHER_GYM` to point them at another checkout's
 `gym` folder (a worktree has no `runs\`, which is not in git).
 
-Window controls: the mouse steers (left button or space boosts), `P` hands the snake back to the
+## Without the userscript (`--browser`)
+
+`--browser` removes the manual steps above: the client launches a Chrome/Chromium/Edge it finds on
+the machine, injects `userscript/relay.user.js` through the DevTools protocol (so there is nothing
+to install), opens slither.io, and presses Play. The browser holds the real game connection exactly
+as a hand-installed userscript would; it runs in a throwaway profile and is closed when the client
+exits.
+
+```sh
+cargo run --release -- --headless --browser --policy ws://127.0.0.1:10043   # headless training
+cargo run --release -- --browser                                            # window, mouse steers
+```
+
+Options: `--show-browser` gives Chrome a visible window (it is headless otherwise), `--chrome <path>`
+picks the binary when it is not found automatically, and `--nick <name>` sets the name over the
+snake. A Chrome, Chromium or Edge install is required. Chrome blocks the ad-heavy slither.io domain
+with its built-in Safe Browsing / ad filter, so the throwaway profile is launched with those content
+blocks turned off; if a launch is blocked anyway the client simply relaunches.
+
+## Window controls
+
+The mouse steers (left button or space boosts), `P` hands the snake back to the
 browser's own mouse and takes it again, the mouse wheel zooms, `Esc` quits.
 
 Options: `--relay <addr>` changes where the userscript connects (default `127.0.0.1:10044`; change
@@ -63,6 +88,8 @@ mode prints a status line.
 | `protocol` | Splits bundled server messages and decodes each packet (protocol 14 and later). |
 | `world` | Applies packets: snakes and their bodies, food, leaderboard; head extrapolation between steps; scores. |
 | `relay` | WebSocket server for the userscript: binary game messages in, steering out. |
+| `browser` | Launches a Chrome/Chromium/Edge, injects the relay script, and opens slither.io, so `--browser` needs no userscript install. |
+| `direct` | `--direct`: connects straight to the game servers with no browser (see the module's own note on the official servers' handshake fingerprinting). |
 | `policy` | Speaks `bridge.py`'s JSON protocol: `constants` once per join, `state` every `decision_ms`, `action` back. The payload matches what `gym/client/script.js` sent. |
 | `render` | macroquad (OpenGL) drawing with plain shapes: grid, arena border, food, snakes, HUD, leaderboard, minimap. |
 
