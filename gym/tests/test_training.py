@@ -1,5 +1,4 @@
 from dataclasses import replace
-from pathlib import Path
 
 import torch
 
@@ -138,9 +137,9 @@ def test_resuming_with_memory_keeps_the_trained_policy(tmp_path):
     assert resumed.update == 8
 
 
-def test_replaying_a_rollout_reproduces_the_decisions_made_with_memory():
+def test_replaying_a_rollout_reproduces_the_decisions_made_with_memory(tmp_path):
     torch.manual_seed(0)
-    trainer = PPOTrainer(tiny_config(), Path("unused"), torch.device("cpu"), compile=False)
+    trainer = PPOTrainer(tiny_config(), tmp_path, torch.device("cpu"), compile=False)
     with torch.no_grad():  # make the memory matter, as it will after training
         trainer.policy.memory_out.weight.normal_(0.0, 0.5)
     observation = trainer.env.reset()
