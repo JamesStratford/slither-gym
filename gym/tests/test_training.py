@@ -25,7 +25,7 @@ def test_env_step_shapes_and_episode_stats():
     env = SelfPlayArena(config)
     observation = env.reset()
     worlds, policy_slots = config.arena.num_worlds, 3
-    assert observation.grid.shape == (worlds, policy_slots, 12, 32, 32)  # coarse + fine view
+    assert observation.grid.shape == (worlds, policy_slots, 16, 32, 32)  # coarse + fine view, 8 channels each
     assert observation.grid.dtype == torch.uint8
     for _ in range(20):
         actions = torch.stack((torch.randint(0, NUM_TURNS, (worlds, policy_slots)),
@@ -91,3 +91,25 @@ def test_episode_stats_survive_respawn():
         _, _, _, stats = env.step(actions)
         lengths.extend(stats.length[stats.finished].tolist())
     assert lengths and min(lengths) >= 1
+
+
+def test_resuming_with_motion_channels_keeps_the_trained_policy(tmp_path):
+    without_motion = replace(tiny_config(), observation=ObservationConfig(grid_size=32, motion_channels=False))
+    first = PPOTrainer(without_motion, tmp_path, torch.device("cpu"), compile=False)
+    first.train()
+    old_policy, _ = load_policy(tmp_path / "checkpoints" / "latest.pt", "cpu")
+
+    longer = replace(tiny_config(), ppo=replace(tiny_config().ppo, total_steps=tiny_config().ppo.total_steps * 2))
+    second = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    second.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+
+    observation = second.env.reset().flatten()
+    per_view_old, per_view_new = 6, 8
+    old_channels = [view * per_view_new + kind for view in range(2) for kind in range(per_view_old)]
+    with torch.no_grad():
+        new_out = second.policy(observation.grid, observation.scalars)
+        old_out = old_policy(observation.grid[:, old_channels], observation.scalars)
+    for new, old in zip(new_out, old_out):
+        assert torch.allclose(new, old, atol=1e-5)
+    second.train()  # the widened optimizer state steps without shape errors
+    assert second.update == 8
