@@ -1,3 +1,4 @@
+mod direct;
 mod policy;
 mod protocol;
 mod relay;
@@ -24,7 +25,20 @@ struct Arguments {
     /// Run without a window, printing a status line every few seconds.
     #[arg(long)]
     headless: bool,
-    /// Where the browser userscript connects.
+    /// Connect straight to slither.io's servers instead of waiting for the browser relay. No
+    /// browser or userscript is needed; this client holds the game connection itself.
+    #[arg(long)]
+    direct: bool,
+    /// Name over the snake in `--direct` mode (max 24 bytes; empty for none).
+    #[arg(long, default_value = "")]
+    nick: String,
+    /// Snake colour in `--direct` mode, 0..=8; omitted picks one at random.
+    #[arg(long)]
+    color: Option<u8>,
+    /// Force a single game server `ip:port` in `--direct` mode instead of the live list.
+    #[arg(long)]
+    server: Option<String>,
+    /// Where the browser userscript connects (ignored with `--direct`).
     #[arg(long, default_value = "127.0.0.1:10044")]
     relay: SocketAddr,
     /// Steer by the policy bridge at this URL (`uv run slither-bridge`), e.g. ws://127.0.0.1:10043.
@@ -40,7 +54,19 @@ fn main() -> anyhow::Result<()> {
     let arguments = Arguments::parse();
     let shared = Arc::new(Shared::default());
     let (steering, steering_updates) = watch::channel(None::<Steering>);
-    let network = run_network(arguments.relay, arguments.policy.clone(), shared.clone(), steering.clone(), steering_updates);
+    let direct_join = arguments.direct.then(|| direct::Join {
+        nick: arguments.nick.clone(),
+        color: arguments.color.unwrap_or_else(random_color).min(8),
+        server: arguments.server.clone(),
+    });
+    let network = run_network(
+        arguments.relay,
+        arguments.policy.clone(),
+        direct_join,
+        shared.clone(),
+        steering.clone(),
+        steering_updates,
+    );
 
     if arguments.headless {
         let runtime = tokio::runtime::Runtime::new()?;
@@ -65,6 +91,7 @@ fn main() -> anyhow::Result<()> {
 async fn run_network(
     relay_address: SocketAddr,
     policy_url: Option<String>,
+    direct_join: Option<direct::Join>,
     shared: Arc<Shared>,
     steering: watch::Sender<Option<Steering>>,
     steering_updates: watch::Receiver<Option<Steering>>,
@@ -72,7 +99,18 @@ async fn run_network(
     if let Some(url) = policy_url {
         tokio::spawn(policy::drive_from_bridge(url, shared.clone(), steering));
     }
+    if let Some(join) = direct_join {
+        return direct::run(join, shared, steering_updates).await;
+    }
     relay::serve_browser(relay_address, shared, steering_updates).await
+}
+
+/// A snake colour 0..=8, as the official client picks when the player has not chosen one.
+fn random_color() -> u8 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos() as u64);
+    (nanos % 9) as u8
 }
 
 async fn print_status(shared: Arc<Shared>, interval: Duration) {
