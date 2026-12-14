@@ -6,7 +6,7 @@
 // @match        http://slither.io/*
 // @run-at       document-end
 // @grant        unsafeWindow
-// @version      0.6.0
+// @version      0.7.0
 // ==/UserScript==
 
 // Payload format is documented in gym/slither_gym/bridge.py. Field names below (slither,
@@ -14,7 +14,7 @@
 // globals and may change between client versions.
 
 const BRIDGE_URL = 'ws://127.0.0.1:10043';
-const FRAMES_PER_DECISION = 8;   // the simulator decides 7.5 times per second
+const DEFAULT_DECISION_MS = 133; // until the bridge says how often its checkpoint decides
 const VIEW_DISTANCE = 2500;      // covers the policy's view at its widest zoom (1700 radius, corners)
 const STEER_DISTANCE = 300;      // virtual mouse distance from the head, in screen pixels
 const MENU_PAUSE_MS = 1000;      // time on the menu before pressing Play again
@@ -26,7 +26,8 @@ const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 
 let socket = null;
 let awaitingReply = false;
-let frame = 0;
+let decisionMs = DEFAULT_DECISION_MS;
+let lastSentAt = 0;
 let targetAngle = null;
 let boost = false;
 let constantsSent = false;
@@ -39,6 +40,7 @@ const connectBridge = () => {
         if (data.type === 'action') {
             targetAngle = data.payload.angle;
             boost = data.payload.boost === 1;
+            if (data.payload.decision_ms) decisionMs = data.payload.decision_ms;
         }
         awaitingReply = false;
     });
@@ -113,6 +115,7 @@ const sendState = () => {
     if (!socket || socket.readyState !== WebSocket.OPEN || awaitingReply) return;
     if (!constantsSent) sendConstants();
     awaitingReply = true;
+    lastSentAt = performance.now();
     socket.send(JSON.stringify({
         type: 'state',
         payload: {
@@ -164,7 +167,8 @@ const onRedraw = () => {
     }
     hasPlayed = true;
     playPressedAt = null;
-    if (++frame % FRAMES_PER_DECISION === 0) sendState();
+    // Paced by the clock, not by frames: redraw runs at the monitor's refresh rate.
+    if (performance.now() - lastSentAt >= decisionMs) sendState();
     steer();
 };
 

@@ -92,6 +92,8 @@ class SelfPlayArena:
         shape = (arena_config.num_worlds, learners + opponents)
         self.previous_actions = torch.zeros(*shape, 2, dtype=torch.long, device=self.device)
         self.previous_actions[..., 0] = STRAIGHT_ACTION
+        self.held_target = torch.zeros(shape, device=self.device)
+        self.held_boost = torch.zeros(shape, dtype=torch.bool, device=self.device)
         self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
         self.life_kills = torch.zeros_like(self.life_steps)
         self.life_prey_score = torch.zeros_like(self.life_steps)  # total score of the snakes killed
@@ -128,10 +130,14 @@ class SelfPlayArena:
         outcome = self.advance(policy_actions)
         return self.observe(), outcome.reward, outcome.events.died, outcome.stats
 
-    def advance(self, policy_actions: torch.Tensor) -> "StepOutcome":
-        """Like `step`, without encoding observations: for callers that encode their own."""
+    def advance(self, policy_actions: torch.Tensor, deciding: torch.Tensor | None = None) -> "StepOutcome":
+        """Like `step`, without encoding observations: for callers that encode their own.
+
+        `deciding` (learners + opponents,) bool marks the slots that act this step; the others
+        keep steering at the target they chose last, for policies that decide less often.
+        """
         policy_actions = self._apply_sticky_actions(policy_actions)
-        target_heading, boost = self._targets_for_all_slots(policy_actions)
+        target_heading, boost = self._targets_for_all_slots(policy_actions, deciding)
         events = self.arena.step(target_heading, boost)
 
         reward = self._reward(events)
@@ -151,13 +157,20 @@ class SelfPlayArena:
         self.previous_actions = actions
         return actions
 
-    def _targets_for_all_slots(self, policy_actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _targets_for_all_slots(self, policy_actions: torch.Tensor,
+                               deciding: torch.Tensor | None) -> tuple[torch.Tensor, torch.Tensor]:
         heading = self.arena.heading
         target = heading.clone()
         boost = torch.zeros_like(self.arena.alive)
         policy = self.policy_slots
-        target[:, policy] = heading[:, policy] + self.turn_offsets[policy_actions[..., 0]]
-        boost[:, policy] = policy_actions[..., 1] == 1
+        policy_target = heading[:, policy] + self.turn_offsets[policy_actions[..., 0]]
+        policy_boost = policy_actions[..., 1] == 1
+        if deciding is not None:
+            policy_target = torch.where(deciding, policy_target, self.held_target)
+            policy_boost = torch.where(deciding, policy_boost, self.held_boost)
+        self.held_target, self.held_boost = policy_target, policy_boost
+        target[:, policy] = policy_target
+        boost[:, policy] = policy_boost
         if self.bot_slots.numel():
             bot_target, bot_boost, self.bot_personality = self._bot_actions(
                 self.arena.snapshot(), self.bot_slots, self.bot_personality
@@ -222,5 +235,7 @@ class SelfPlayArena:
         policy_died = died[:, : self.policy_slots.numel()]
         self.previous_actions[..., 0].masked_fill_(policy_died, STRAIGHT_ACTION)
         self.previous_actions[..., 1].masked_fill_(policy_died, 0)
+        self.held_target = torch.where(policy_died, self.arena.heading[:, self.policy_slots], self.held_target)
+        self.held_boost = self.held_boost & ~policy_died
         bot_died = died[:, self.policy_slots.numel():]
         self.bot_personality = self.bot_personality.resampled_where(bot_died, self._strategy_weights)

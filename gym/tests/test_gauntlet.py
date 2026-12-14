@@ -1,4 +1,5 @@
 import math
+from dataclasses import replace
 
 import pytest
 import torch
@@ -9,7 +10,7 @@ from slither_gym.gauntlet import (
     BOT_ELO, Contestant, GauntletSettings, bradley_terry_elo, checkpoints_in_run, play_match, run_gauntlet,
 )
 
-TINY = GauntletSettings(worlds=2, steps=30, solo_snakes=2)
+TINY = GauntletSettings(worlds=2, minutes=0.05, solo_snakes=2)
 
 
 def contestant(name: str, fine_view_radius: float) -> Contestant:
@@ -41,6 +42,18 @@ def test_league_mixes_checkpoints_with_different_observations():
     for entry in result.contestants:
         assert entry.score_held > 0
         assert math.isfinite(entry.elo)
+
+
+def test_league_mixes_checkpoints_that_decide_at_different_rates():
+    slow = replace(contestant("slow", 300.0), substeps_per_decision=4)
+    result = play_match([contestant("fast", 300.0), slow], snakes_each=2, settings=TINY, device=torch.device("cpu"))
+    assert [entry.name for entry in result.contestants] == ["fast", "slow"]
+
+
+def test_a_decision_rate_the_match_cannot_tick_at_is_refused():
+    odd = replace(contestant("odd", 300.0), substeps_per_decision=3)
+    with pytest.raises(ValueError, match="multiple"):
+        play_match([odd], snakes_each=2, settings=TINY, device=torch.device("cpu"))
 
 
 def test_run_gauntlet_reports_solo_and_league():

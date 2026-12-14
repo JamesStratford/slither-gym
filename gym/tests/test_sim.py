@@ -16,6 +16,19 @@ def decision_seconds(arena: Arena) -> float:
     return arena.config.physics_dt * arena.config.substeps_per_decision
 
 
+def decisions_in(arena: Arena, seconds: float) -> int:
+    return max(1, round(seconds / decision_seconds(arena)))
+
+
+def step_for(arena: Arena, seconds: float, boost: torch.Tensor):
+    """Step straight ahead for about `seconds`, stopping after the first death."""
+    for _ in range(decisions_in(arena, seconds)):
+        events = arena.step(arena.heading.clone(), boost)
+        if events.died.any():
+            break
+    return events
+
+
 def test_reset_spawns_live_snakes_inside_the_arena():
     arena = Arena(small_arena_config(big_spawn_prob=0.5))
     arena.reset()
@@ -56,7 +69,7 @@ def test_head_into_body_kills_and_credits_killer(empty_arena):
     # Snake 1 lies along the x axis heading +x; snake 0 drives straight down into it.
     place_snake(empty_arena, 0, 1, (500.0, 0.0), heading=0.0, score=500.0)
     place_snake(empty_arena, 0, 0, (300.0, 40.0), heading=-math.pi / 2)
-    events = empty_arena.step(empty_arena.heading.clone(), no_boost(empty_arena))
+    events = step_for(empty_arena, seconds=0.25, boost=no_boost(empty_arena))
     assert events.died[0, 0] and not events.died[0, 1]
     assert events.killed_by[0, 0].item() == 1
     assert events.kills[0, 1].item() == 1.0
@@ -96,9 +109,10 @@ def test_boost_is_faster_costs_score_and_drops_food(empty_arena):
     place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0, score=300.0)
     boost = no_boost(empty_arena)
     boost[0, 0] = True
-    for _ in range(4):
+    decisions = decisions_in(empty_arena, seconds=0.5)
+    for _ in range(decisions):
         events = empty_arena.step(empty_arena.heading.clone(), boost)
-    expected_distance = empty_arena.mechanics.boost_speed * decision_seconds(empty_arena) * 4
+    expected_distance = empty_arena.mechanics.boost_speed * decision_seconds(empty_arena) * decisions
     assert abs(empty_arena.head_xy[0, 0, 0].item() - expected_distance) < 1e-2
     assert empty_arena.score[0, 0] < 300.0
     assert events.score_gain[0, 0] < 0
