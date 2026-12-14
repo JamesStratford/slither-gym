@@ -40,7 +40,8 @@ class ArenaConfig:
     arena_radius_range: tuple[float, float] = (2500.0, 4500.0)
 
     physics_dt: float = 1.0 / 30.0
-    substeps_per_decision: int = 4  # 7.5 decisions/s, close to the real-game bridge's ~6/s.
+    # 15 decisions/s: a decision every 67 ms, quick enough to dodge a snake cutting across.
+    substeps_per_decision: int = 2
 
     natural_food_slots: int = 1200
     dynamic_food_slots: int = 2048
@@ -119,8 +120,9 @@ class PPOConfig:
     minibatch_size: int = 4096
     learning_rate: float = 3e-4
     anneal_lr: bool = True
-    gamma: float = 0.995
-    gae_lambda: float = 0.95
+    # Per decision, so they look as far ahead in seconds as 0.995/0.95 did at 7.5 decisions/s.
+    gamma: float = 0.9975
+    gae_lambda: float = 0.975
     clip_coef: float = 0.2
     value_clip_coef: float = 0.2
     entropy_coef: float = 0.01

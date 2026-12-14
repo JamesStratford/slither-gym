@@ -131,6 +131,12 @@ class PolicyController:
         self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score)
         self.player_slot = torch.tensor([0], device=device)
 
+    @property
+    def decision_ms(self) -> float:
+        """How often the checkpoint was trained to decide: the userscript paces itself by this."""
+        arena = self.config.arena
+        return 1000.0 * arena.physics_dt * arena.substeps_per_decision
+
     def report_constants(self, server_values: dict) -> None:
         print(f"server constants: {server_values}", flush=True)
         mismatches = constant_mismatches(server_values, self.config.game)
@@ -160,7 +166,8 @@ async def serve(controller: PolicyController, host: str, port: int) -> None:
                 if data.get("type") != "state":
                     continue
                 action = controller.decide(data["payload"])
-                reply = {"type": "action", "payload": {"angle": action.angle, "boost": int(action.boost)}}
+                reply = {"type": "action", "payload": {"angle": action.angle, "boost": int(action.boost),
+                                                       "decision_ms": controller.decision_ms}}
                 await websocket.send(json.dumps(reply))
         except websockets.exceptions.ConnectionClosed:
             pass

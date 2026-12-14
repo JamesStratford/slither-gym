@@ -1,10 +1,11 @@
 import math
+from dataclasses import replace
 
 import pytest
 import torch
 
 from slither_gym.config import ObservationConfig, RewardConfig, TrainConfig
-from slither_gym.env import SelfPlayArena
+from slither_gym.env import TURN_OFFSETS, SelfPlayArena
 from slither_gym.sim import BORDER, NOT_KILLED, DecisionEvents
 
 from conftest import small_arena_config
@@ -114,3 +115,19 @@ def test_eating_corpse_food_is_counted():
     arena.corpse_eaten = torch.zeros_like(arena.score)
     arena._eat_food()
     assert arena.corpse_eaten[0, 0].item() >= arena.food_value[0, pellet].item() > 0
+
+
+def test_slots_that_are_not_deciding_keep_steering_at_their_last_target():
+    env = make_env()
+    turn_hard = torch.zeros(1, 3, 2, dtype=torch.long)
+    turn_hard[..., 0] = 0  # the largest left turn
+    env.config = replace(env.config, sticky_action_prob=0.0)
+    env.advance(turn_hard)
+    first_target = env.held_target.clone()
+    straight = torch.full((1, 3, 2), 0, dtype=torch.long)
+    straight[..., 0] = len(TURN_OFFSETS) // 2
+    env.advance(straight, deciding=torch.tensor([False, True, True]))
+    alive = env.arena.alive[0, 0]
+    if alive:
+        assert env.held_target[0, 0].item() == pytest.approx(first_target[0, 0].item())
+    assert env.held_target[0, 1].item() == pytest.approx(env.arena.heading[0, 1].item(), abs=0.5)

@@ -49,7 +49,10 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   `--observation.fine_view_radius 0` turns the fine view off (older checkpoints load that way).
 - **Action**: `MultiDiscrete([9, 2])`: a heading offset of 0, ±π/16, ±π/8, ±π/4 or ±π/2 from
   the current heading, and boost on/off. The snake turns toward the target at its size-limited
-  turn rate, the same as steering at the cursor in the real game.
+  turn rate, the same as steering at the cursor in the real game. It decides 15 times a second
+  (`--arena.substeps_per_decision 2`), fast enough to dodge a snake cutting across; checkpoints
+  trained before December 2026 decide 7.5 times a second, and the bridge tells the userscript
+  which rate to keep.
 - **Reward** (tuned for a predator, `--reward.*`): growth pays `ln(new score / old score)`,
   so doubling is worth the same at any size and getting huge stops paying. A kill pays
   `1 + 0.5·ln(victim score/10)`: 1 for a fresh snake, 3.3 for a 1,000-score one. Death costs
@@ -57,7 +60,7 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   Eating a dead snake's food pays a further 0.002 per unit, so the predator goes back to eat
   its kills; boost trails don't count, so this can't be farmed. Training logs
   `episode/prey_score` (total score of the snakes a life killed) and `episode/corpse_eaten`,
-  and the gauntlet reports prey score per 1,000 decisions.
+  and the gauntlet reports prey score per minute.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
   it spawns: a strategy plus randomised caution and boldness. Strategies
@@ -130,7 +133,10 @@ uv run slither-gauntlet runs/a/checkpoints/latest.pt runs/b/checkpoints/latest.p
   (a Bradley-Terry fit), with the bots fixed at 1000.
 
 The headline number is *score held*: the mean score of a checkpoint's snakes across every
-decision. Kills and deaths are per 1,000 snake-decisions, since lives often outlast a match.
+decision. Kills, prey score and deaths are per minute of snake life, since lives often outlast
+a match. Minutes rather than decisions, so checkpoints that decide at different rates compare:
+the match ticks 15 times a second, and a checkpoint trained to decide 7.5 times a second keeps
+steering at its last choice in between.
 
 ### Memory
 

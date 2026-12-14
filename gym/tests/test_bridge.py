@@ -1,7 +1,8 @@
 import torch
 
-from slither_gym.bridge import constant_mismatches, food_radius_from_value, snapshot_from_payload
-from slither_gym.config import GameConstants, ObservationConfig
+from slither_gym.bridge import PolicyController, constant_mismatches, food_radius_from_value, snapshot_from_payload
+from slither_gym.checkpoint import build_policy, config_to_dict
+from slither_gym.config import GameConstants, ObservationConfig, TrainConfig
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Arena
 
@@ -62,3 +63,12 @@ def test_constant_mismatches_name_the_flags_to_retrain_with():
     mismatches = constant_mismatches(live, trained)
     assert len(mismatches) == 1
     assert mismatches[0].startswith("--game.base_speed 6.5")
+
+
+def test_bridge_tells_the_userscript_how_often_its_checkpoint_decides(tmp_path):
+    for substeps, expected_ms in ((2, 1000.0 / 15), (4, 1000.0 / 7.5)):
+        config = TrainConfig(arena=small_arena_config(substeps_per_decision=substeps))
+        path = tmp_path / f"substeps_{substeps}.pt"
+        torch.save({"config": config_to_dict(config), "model": build_policy(config).state_dict()}, path)
+        controller = PolicyController(str(path), torch.device("cpu"), deterministic=True)
+        assert abs(controller.decision_ms - expected_ms) < 1e-6
