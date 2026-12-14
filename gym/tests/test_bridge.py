@@ -1,0 +1,55 @@
+import torch
+
+from slither_gym.bridge import snapshot_from_payload
+from slither_gym.config import ObservationConfig
+from slither_gym.observation import ObservationEncoder
+from slither_gym.sim import Arena
+
+from conftest import small_arena_config
+
+GAME_CENTER = 21600.0
+
+
+def payload_from_arena(arena: Arena, world: int = 0) -> dict:
+    """Describe an arena world the way the userscript would, in offset game coordinates."""
+    snapshot = arena.snapshot()
+
+    def snake(slot: int) -> dict:
+        parts = snapshot.body_xy[world, slot][snapshot.body_valid[world, slot]] + GAME_CENTER
+        return {
+            "x": snapshot.head_xy[world, slot, 0].item() + GAME_CENTER,
+            "y": snapshot.head_xy[world, slot, 1].item() + GAME_CENTER,
+            "ang": snapshot.heading[world, slot].item(),
+            "sc": snapshot.scale[world, slot].item(),
+            "sp": 14.0 if snapshot.boosting[world, slot] else 6.0,
+            "score": snapshot.score[world, slot].item(),
+            "parts": parts.flatten().tolist(),
+        }
+
+    alive_food = snapshot.food_alive[world]
+    foods = torch.cat((snapshot.food_xy[world][alive_food] + GAME_CENTER, snapshot.food_value[world][alive_food, None]), 1)
+    return {
+        "arena": {"x": GAME_CENTER, "y": GAME_CENTER, "radius": snapshot.arena_radius[world].item()},
+        "me": snake(0),
+        "snakes": [snake(slot) for slot in range(1, snapshot.head_xy.shape[1])],
+        "foods": foods.flatten().tolist(),
+    }
+
+
+def test_bridge_observation_matches_simulator_observation():
+    arena = Arena(small_arena_config(big_spawn_prob=1.0, big_spawn_score_range=(50.0, 400.0)))
+    arena.reset()
+    for _ in range(10):
+        arena.step(arena.heading + 0.2, torch.zeros_like(arena.alive))
+    encoder = ObservationEncoder(ObservationConfig(grid_size=48, view_radius=3000.0), arena.config.boost_min_score)
+    player = torch.tensor([0])
+
+    sim_grid, sim_scalars = encoder.encode(arena.snapshot(), player)
+    bridge_snapshot = snapshot_from_payload(payload_from_arena(arena), arena.num_segments, torch.device("cpu"))
+    bridge_grid, bridge_scalars = encoder.encode(bridge_snapshot, player)
+
+    assert sim_grid[0].sum() > 0
+    # Allow off-by-one-cell differences from float rounding after the coordinate offset.
+    mismatched_cells = (sim_grid[0].int() - bridge_grid[0].int()).abs().gt(2).float().mean()
+    assert mismatched_cells < 0.002
+    assert torch.allclose(sim_scalars[0], bridge_scalars[0], atol=1e-3)

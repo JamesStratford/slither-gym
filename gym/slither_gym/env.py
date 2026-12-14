@@ -1,0 +1,176 @@
+"""Multi-agent self-play environment on top of the batched arena.
+
+Every world's snake slots are split into three roles:
+    learners   controlled by the policy being trained (these produce training data)
+    opponents  controlled by a frozen past version of the policy
+    bots       scripted heuristics
+
+Actions are MultiDiscrete([NUM_TURNS, 2]): a heading offset relative to the snake's
+current heading, and boost on/off. The snake turns toward that heading at its max turn
+rate, like steering at the mouse cursor in the real client.
+"""
+
+import math
+from dataclasses import dataclass
+
+import torch
+
+from slither_gym import bots
+from slither_gym.config import ArenaConfig, ObservationConfig, RewardConfig
+from slither_gym.observation import NUM_CHANNELS, NUM_SCALARS, ObservationEncoder
+from slither_gym.sim import BORDER, Arena, DecisionEvents
+
+TURN_OFFSETS = (-math.pi / 2, -math.pi / 4, -math.pi / 8, -math.pi / 16, 0.0,
+                math.pi / 16, math.pi / 8, math.pi / 4, math.pi / 2)
+NUM_TURNS = len(TURN_OFFSETS)
+NUM_BOOST = 2
+STRAIGHT_ACTION = TURN_OFFSETS.index(0.0)
+
+
+@dataclass
+class Observation:
+    grid: torch.Tensor  # (B, So, C, G, G) uint8
+    scalars: torch.Tensor  # (B, So, D)
+
+    def slots(self, start: int, stop: int) -> "Observation":
+        return Observation(self.grid[:, start:stop], self.scalars[:, start:stop])
+
+    def flatten(self) -> "Observation":
+        return Observation(self.grid.flatten(0, 1), self.scalars.flatten(0, 1))
+
+
+@dataclass
+class EpisodeStats:
+    """Learner lives that ended this step: dense (B, learners) tensors, valid where `finished`."""
+
+    finished: torch.Tensor
+    final_score: torch.Tensor
+    growth: torch.Tensor
+    length: torch.Tensor
+    kills: torch.Tensor
+    killed_by_role: torch.Tensor  # role index from ROLE_NAMES
+
+
+BORDER_ROLE = 3
+ROLE_NAMES = ("learner", "opponent", "bot", "border")
+
+
+class SelfPlayArena:
+    def __init__(self, arena_config: ArenaConfig, observation_config: ObservationConfig,
+                 reward_config: RewardConfig, device: torch.device | str = "cpu", compile: bool = False):
+        if arena_config.bot_snakes_per_world < 0:
+            raise ValueError("learner + opponent snakes exceed snakes_per_world")
+        self.config = arena_config
+        self.reward_config = reward_config
+        self.device = torch.device(device)
+        self.arena = Arena(arena_config, self.device, compile=compile)
+        self.encoder = ObservationEncoder(observation_config, arena_config.boost_min_score, compile=compile)
+
+        learners, opponents = arena_config.learner_snakes_per_world, arena_config.opponent_snakes_per_world
+        self.num_learners, self.num_opponents = learners, opponents
+        self.policy_slots = torch.arange(learners + opponents, device=self.device)
+        self.bot_slots = torch.arange(learners + opponents, arena_config.snakes_per_world, device=self.device)
+        self.role_of_slot = torch.tensor(
+            [0] * learners + [1] * opponents + [2] * arena_config.bot_snakes_per_world, device=self.device
+        )
+        self.turn_offsets = torch.tensor(TURN_OFFSETS, device=self.device)
+        self._bot_actions = torch.compile(bots.heuristic_actions) if compile else bots.heuristic_actions
+
+        shape = (arena_config.num_worlds, learners + opponents)
+        self.previous_actions = torch.zeros(*shape, 2, dtype=torch.long, device=self.device)
+        self.previous_actions[..., 0] = STRAIGHT_ACTION
+        self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
+        self.life_kills = torch.zeros_like(self.life_steps)
+        self.spawn_score = torch.zeros_like(self.life_steps)
+
+    @property
+    def num_worlds(self) -> int:
+        return self.config.num_worlds
+
+    def reset(self) -> Observation:
+        self.arena.reset()
+        self.life_steps.zero_()
+        self.life_kills.zero_()
+        self.spawn_score.copy_(self.arena.score)
+        return self.observe()
+
+    def observe(self) -> Observation:
+        if self.policy_slots.numel() == 0:
+            return self._empty_observation()
+        grid, scalars = self.encoder.encode(self.arena.snapshot(), self.policy_slots)
+        return Observation(grid, scalars)
+
+    def _empty_observation(self) -> Observation:
+        size = self.encoder.config.grid_size
+        grid = torch.zeros(self.num_worlds, 0, NUM_CHANNELS, size, size, dtype=torch.uint8, device=self.device)
+        return Observation(grid, torch.zeros(self.num_worlds, 0, NUM_SCALARS, device=self.device))
+
+    def step(self, policy_actions: torch.Tensor) -> tuple[Observation, torch.Tensor, torch.Tensor, EpisodeStats]:
+        """Apply actions (B, learners + opponents, 2); return obs, reward (B, S), done (B, S), stats."""
+        policy_actions = self._apply_sticky_actions(policy_actions)
+        target_heading, boost = self._targets_for_all_slots(policy_actions)
+        events = self.arena.step(target_heading, boost)
+
+        reward = self._reward(events)
+        self.life_steps += 1
+        self.life_kills += events.kills
+        stats = self._finished_learner_lives(events)
+
+        self._start_new_lives(events.died)
+        return self.observe(), reward, events.died, stats
+
+    def _apply_sticky_actions(self, actions: torch.Tensor) -> torch.Tensor:
+        sticky = torch.rand(actions.shape[:2], device=self.device)
+        sticky = sticky < self.config.sticky_action_prob
+        actions = torch.where(sticky[..., None], self.previous_actions, actions)
+        self.previous_actions = actions
+        return actions
+
+    def _targets_for_all_slots(self, policy_actions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        heading = self.arena.heading
+        target = heading.clone()
+        boost = torch.zeros_like(self.arena.alive)
+        policy = self.policy_slots
+        target[:, policy] = heading[:, policy] + self.turn_offsets[policy_actions[..., 0]]
+        boost[:, policy] = policy_actions[..., 1] == 1
+        if self.bot_slots.numel():
+            bot_target, bot_boost = self._bot_actions(self.arena.snapshot(), self.bot_slots)
+            target[:, self.bot_slots] = bot_target
+            boost[:, self.bot_slots] = bot_boost
+        return target, boost
+
+    def _reward(self, events: DecisionEvents) -> torch.Tensor:
+        config = self.reward_config
+        reward = config.growth_per_score * events.score_gain
+        reward += config.kill_bonus * events.kills
+        reward += config.alive_bonus * ~events.died
+        size_at_death = torch.log(events.score_at_death.clamp_min(self.config.start_score) / self.config.start_score)
+        death_penalty = config.death_base + config.death_per_log_score * size_at_death
+        return reward - death_penalty * events.died
+
+    def _finished_learner_lives(self, events: DecisionEvents) -> EpisodeStats:
+        learners = slice(0, self.num_learners)
+        killer_role = self.role_of_slot[events.killed_by.clamp_min(0)]
+        killer_role = torch.where(events.killed_by == BORDER, BORDER_ROLE, killer_role)
+
+        def pick(values: torch.Tensor) -> torch.Tensor:
+            # Copy: life counters are reset in place when the snake respawns.
+            return values[:, learners].clone()
+
+        return EpisodeStats(
+            finished=pick(events.died),
+            final_score=pick(events.score_at_death),
+            growth=pick(events.score_at_death - self.spawn_score),
+            length=pick(self.life_steps),
+            kills=pick(self.life_kills),
+            killed_by_role=pick(killer_role),
+        )
+
+    def _start_new_lives(self, died: torch.Tensor) -> None:
+        self.arena.respawn(died)
+        self.life_steps.masked_fill_(died, 0)
+        self.life_kills.masked_fill_(died, 0)
+        self.spawn_score = torch.where(died, self.arena.score, self.spawn_score)
+        policy_died = died[:, : self.policy_slots.numel()]
+        self.previous_actions[..., 0].masked_fill_(policy_died, STRAIGHT_ACTION)
+        self.previous_actions[..., 1].masked_fill_(policy_died, 0)
