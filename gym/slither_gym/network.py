@@ -13,21 +13,27 @@ from slither_gym.observation import NUM_SCALARS
 
 
 class ResidualBlock(nn.Module):
+    """Adds a refinement to its input. The refinement starts at zero, so a new block passes its
+    input through unchanged: that trains deep stacks smoothly and lets a trained network grow
+    a block without changing what it does."""
+
     def __init__(self, channels: int):
         super().__init__()
         self.conv_a = nn.Conv2d(channels, channels, 3, padding=1)
         self.conv_b = nn.Conv2d(channels, channels, 3, padding=1)
+        nn.init.zeros_(self.conv_b.weight)
+        nn.init.zeros_(self.conv_b.bias)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return x + self.conv_b(torch.relu(self.conv_a(torch.relu(x))))
 
 
 class DownsampleStage(nn.Module):
-    def __init__(self, in_channels: int, out_channels: int):
+    def __init__(self, in_channels: int, out_channels: int, blocks: int):
         super().__init__()
         self.conv = nn.Conv2d(in_channels, out_channels, 3, padding=1)
         self.pool = nn.MaxPool2d(3, stride=2, padding=1)
-        self.blocks = nn.Sequential(ResidualBlock(out_channels), ResidualBlock(out_channels))
+        self.blocks = nn.Sequential(*(ResidualBlock(out_channels) for _ in range(blocks)))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.blocks(self.pool(self.conv(x)))
@@ -46,13 +52,13 @@ class ActorCritic(nn.Module):
     """
 
     def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512,
-                 memory_size: int = 0, scalar_size: int = NUM_SCALARS):
+                 memory_size: int = 0, scalar_size: int = NUM_SCALARS, blocks_per_stage: int = 2):
         super().__init__()
         self.grid_size = grid_size
         self.memory_size = memory_size
         stages, in_channels = [], input_channels
         for out_channels in stage_channels:
-            stages.append(DownsampleStage(in_channels, out_channels))
+            stages.append(DownsampleStage(in_channels, out_channels, blocks_per_stage))
             in_channels = out_channels
         self.cnn = nn.Sequential(*stages, nn.ReLU(), nn.Flatten())
         cnn_size = in_channels * (grid_size // 2 ** len(stage_channels)) ** 2

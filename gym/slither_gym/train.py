@@ -216,37 +216,46 @@ class PPOTrainer:
     def load_checkpoint(self, path: Path) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         saved = config_from_dict(checkpoint["config"])
+        self._index_optimizer_state_like_this_policy(checkpoint["optimizer"], saved)
         if saved.observation != self.config.observation:
             self._adapt_to_wider_input(checkpoint, saved.observation)
-        if saved.network.memory_size != self.config.network.memory_size:
-            self._add_memory(checkpoint, saved.network.memory_size)
-        self._load_policy_weights(checkpoint["model"], allow_missing_memory=self._adding_memory(saved))
+        self._load_policy_weights(checkpoint["model"], grown=saved.network != self.config.network)
         self.optimizer.load_state_dict(checkpoint["optimizer"])
         self.update = checkpoint["update"]
         self.global_step = checkpoint["global_step"]
         self.reward_scaler.load_state_dict(checkpoint["reward_scaler"])
         self._load_league(path.parent / LEAGUE_FILE)
 
-    def _load_policy_weights(self, state: dict, allow_missing_memory: bool) -> None:
-        if not allow_missing_memory:
+    def _index_optimizer_state_like_this_policy(self, optimizer: dict, saved: TrainConfig) -> None:
+        """Re-key Adam's per-parameter state from the checkpoint's parameter order to this policy's.
+
+        Optimizer state is indexed by position, and layers added to a grown network (residual
+        blocks, memory) shift the positions of the ones after them. Added layers start fresh.
+        """
+        saved_names = [name for name, _ in build_policy(saved).named_parameters()]
+        names = [name for name, _ in self.policy.named_parameters()]
+        if saved_names == names:
+            return
+        dropped = set(saved_names) - set(names)
+        if dropped:
+            raise ValueError(f"this policy lacks layers the checkpoint has: {sorted(dropped)}")
+        optimizer["state"] = {names.index(saved_names[index]): state for index, state in optimizer["state"].items()}
+        optimizer["param_groups"][0]["params"] = list(range(len(names)))
+
+    def _load_policy_weights(self, state: dict, grown: bool) -> None:
+        """Load trained weights. A grown network keeps its fresh weights for the layers it added,
+        which start silent (zeroed residual refinements and memory output), so it plays as trained."""
+        if not grown:
             self.policy.load_state_dict(state)
             return
-        missing, unexpected = self.policy.load_state_dict(state, strict=False)
-        if unexpected or any(not key.startswith("memory_") for key in missing):
-            raise RuntimeError(f"checkpoint doesn't fit the policy: missing {missing}, unexpected {unexpected}")
-
-    def _adding_memory(self, saved: TrainConfig) -> bool:
-        return saved.network.memory_size == 0 and self.uses_memory
-
-    def _add_memory(self, checkpoint: dict, saved_memory_size: int) -> None:
-        """Give a memoryless checkpoint this run's LSTM. The LSTM's parameters come after all the
-        others, so the optimizer state carries over by index; theirs starts fresh."""
-        if saved_memory_size:
-            raise ValueError(f"can't resume a checkpoint with memory size {saved_memory_size} at "
-                             f"{self.config.network.memory_size}")
-        optimizer = checkpoint["optimizer"]
-        optimizer["param_groups"][0]["params"] = list(range(len(list(self.policy.parameters()))))
-        print(f"added a {self.config.network.memory_size}-unit memory, starting silent", flush=True)
+        fresh = self.policy.state_dict()
+        unexpected = set(state) - set(fresh)
+        if unexpected:
+            raise RuntimeError(f"checkpoint has weights this policy lacks: {sorted(unexpected)}")
+        added = sorted(set(fresh) - set(state))
+        self.policy.load_state_dict({**fresh, **state})
+        print(f"grew the network by {len(added)} tensors ({', '.join(sorted({key.rsplit('.', 2)[0] for key in added}))}), "
+              f"starting silent", flush=True)
 
     def _load_league(self, path: Path) -> None:
         """Restore the run's league if it fits this policy; otherwise start one from the learner."""
