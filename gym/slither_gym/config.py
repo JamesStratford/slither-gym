@@ -93,6 +93,10 @@ class RewardConfig:
     `kill_bonus + kill_bonus_per_log_victim_score * ln(victim score / start score)`:
     about 1 for a fresh snake and 3.3 for a 1,000-score one. The death penalty grows only
     gently with size, so a big snake still takes the risks hunting needs.
+
+    Eating a dead snake's food pays `corpse_food_per_score` per unit on top of growth, so a
+    predator goes back to eat its kill: a 2,000-score victim leaves 1,000 of food, worth 2
+    against the kill's 3.6. Boost trails don't count, so it can't be farmed.
     """
 
     growth_per_score: float = 0.0
@@ -101,6 +105,7 @@ class RewardConfig:
     death_per_log_score: float = 0.25
     kill_bonus: float = 1.0
     kill_bonus_per_log_victim_score: float = 0.5
+    corpse_food_per_score: float = 0.002
     alive_bonus: float = 0.0
 
 

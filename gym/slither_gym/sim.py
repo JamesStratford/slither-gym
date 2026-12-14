@@ -47,6 +47,7 @@ class DecisionEvents:
     died: torch.Tensor  # (B, S) bool, died during this decision
     kills: torch.Tensor  # (B, S) float, snakes this one killed during this decision
     score_gain: torch.Tensor  # (B, S) food eaten minus boost cost while alive
+    corpse_eaten: torch.Tensor  # (B, S) value of dead snakes' food eaten, a subset of score_gain
     score_at_death: torch.Tensor  # (B, S), 0 where the snake didn't die
     killed_by: torch.Tensor  # (B, S) long: killer slot, BORDER, or NOT_KILLED
 
@@ -83,6 +84,8 @@ class Arena:
         self.food_value = zeros(worlds, food_slots)
         self.food_alive = zeros(worlds, food_slots, dtype=torch.bool)
         self.food_lifetime = zeros(worlds, food_slots)
+        self.food_from_corpse = zeros(worlds, food_slots, dtype=torch.bool)
+        self.corpse_eaten = zeros(worlds, snakes)
         self.dynamic_food_cursor = zeros(worlds, dtype=torch.long)
 
         self.arena_radius = zeros(worlds)
@@ -137,6 +140,7 @@ class Arena:
         self.arena_radius = low + (high - low) * self._uniform(self.num_worlds)
         self.alive.zero_()
         self.food_alive.zero_()
+        self.food_from_corpse.zero_()
         self.dynamic_food_cursor.zero_()
         natural_slots = torch.zeros_like(self.food_alive)
         natural_slots[:, : self.config.natural_food_slots] = True
@@ -212,9 +216,10 @@ class Arena:
         score_before = self.score.clone()
         events = DecisionEvents(
             died=torch.zeros_like(self.alive), kills=torch.zeros_like(self.score),
-            score_gain=torch.zeros_like(self.score), score_at_death=torch.zeros_like(self.score),
-            killed_by=torch.full_like(self.newest_point, NOT_KILLED),
+            score_gain=torch.zeros_like(self.score), corpse_eaten=torch.zeros_like(self.score),
+            score_at_death=torch.zeros_like(self.score), killed_by=torch.full_like(self.newest_point, NOT_KILLED),
         )
+        self.corpse_eaten = torch.zeros_like(self.score)
         for _ in range(self.config.substeps_per_decision):
             died, killer, score_now = self._substep(boost)
             events.score_at_death = torch.where(died, score_now, events.score_at_death)
@@ -225,6 +230,7 @@ class Arena:
         events.died = alive_at_start & ~self.alive
         final_score = torch.where(events.died, events.score_at_death, self.score)
         events.score_gain = final_score - score_before
+        events.corpse_eaten = self.corpse_eaten
         return events
 
     def _substep_eager(self, boost_request: torch.Tensor):
@@ -317,7 +323,9 @@ class Arena:
         nearest_distance, eater = distance_sq.min(dim=1)  # (B, F)
         eaten = torch.isfinite(nearest_distance)
         gained = torch.zeros_like(self.score).scatter_add(1, eater, self.food_value * eaten)
+        from_corpse = torch.zeros_like(self.score).scatter_add(1, eater, self.food_value * (eaten & self.food_from_corpse))
         self.score = self.score + gained
+        self.corpse_eaten = self.corpse_eaten + from_corpse
         self.food_alive = self.food_alive & ~eaten
 
     def _detect_collisions(self, body_xy: torch.Tensor, body_valid: torch.Tensor):
@@ -347,14 +355,17 @@ class Arena:
         value_per_point = self.config.death_food_fraction * self.score / self.segment_count
         jitter = self.radius[..., None, None] * _uniform_disk(*dropping.shape, device=self.device)
         worlds = self.num_worlds
-        self._spawn_dynamic_food(
+        dropping_flat = dropping.reshape(worlds, -1)
+        slot = self._spawn_dynamic_food(
             (body_xy + jitter).reshape(worlds, -1, 2),
             (value_per_point[..., None] * dropping).reshape(worlds, -1),
-            dropping.reshape(worlds, -1),
+            dropping_flat,
         )
+        self.food_from_corpse = self.food_from_corpse.scatter(1, slot, dropping_flat)
+        self.food_from_corpse[:, self.trash_slot] = False
 
-    def _spawn_dynamic_food(self, xy: torch.Tensor, value: torch.Tensor, mask: torch.Tensor) -> None:
-        """Write masked items (B, K) into each world's dynamic food ring buffer."""
+    def _spawn_dynamic_food(self, xy: torch.Tensor, value: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
+        """Write masked items (B, K) into each world's dynamic food ring buffer; return their slots."""
         natural, dynamic = self.config.natural_food_slots, self.config.dynamic_food_slots
         rank = torch.cumsum(mask.long(), dim=1) - 1
         slot = natural + torch.remainder(self.dynamic_food_cursor[:, None] + rank, dynamic)
@@ -364,8 +375,10 @@ class Arena:
         self.food_alive = self.food_alive.scatter(1, slot, mask)
         lifetime = torch.full_like(value, self.config.dynamic_food_lifetime_s)
         self.food_lifetime = self.food_lifetime.scatter(1, slot, lifetime)
+        self.food_from_corpse = self.food_from_corpse.scatter(1, slot, torch.zeros_like(mask))
         self.food_alive[:, self.trash_slot] = False
         self.dynamic_food_cursor = torch.remainder(self.dynamic_food_cursor + mask.sum(dim=1), dynamic)
+        return slot
 
     def _age_food(self) -> None:
         natural = self.config.natural_food_slots

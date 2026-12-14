@@ -54,8 +54,10 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   so doubling is worth the same at any size and getting huge stops paying. A kill pays
   `1 + 0.5·ln(victim score/10)`: 1 for a fresh snake, 3.3 for a 1,000-score one. Death costs
   `1 + 0.25·ln(score/10)`, gentle enough that a big snake still takes the risks hunting needs.
-  Training logs `episode/prey_score` (total score of the snakes a life killed), and the
-  gauntlet reports it per 1,000 decisions.
+  Eating a dead snake's food pays a further 0.002 per unit, so the predator goes back to eat
+  its kills; boost trails don't count, so this can't be farmed. Training logs
+  `episode/prey_score` (total score of the snakes a life killed) and `episode/corpse_eaten`,
+  and the gauntlet reports prey score per 1,000 decisions.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
   it spawns: a strategy plus randomised caution and boldness. Strategies

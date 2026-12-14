@@ -49,6 +49,7 @@ class EpisodeStats:
     length: torch.Tensor
     kills: torch.Tensor
     prey_score: torch.Tensor  # total score of the snakes this life killed
+    corpse_eaten: torch.Tensor  # value of dead snakes' food this life ate
     killed_by_role: torch.Tensor  # role index from ROLE_NAMES
 
 
@@ -94,6 +95,7 @@ class SelfPlayArena:
         self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
         self.life_kills = torch.zeros_like(self.life_steps)
         self.life_prey_score = torch.zeros_like(self.life_steps)  # total score of the snakes killed
+        self.life_corpse_eaten = torch.zeros_like(self.life_steps)
         self.spawn_score = torch.zeros_like(self.life_steps)
 
     @property
@@ -105,6 +107,7 @@ class SelfPlayArena:
         self.life_steps.zero_()
         self.life_kills.zero_()
         self.life_prey_score.zero_()
+        self.life_corpse_eaten.zero_()
         self.spawn_score.copy_(self.arena.score)
         return self.observe()
 
@@ -135,6 +138,7 @@ class SelfPlayArena:
         self.life_steps += 1
         self.life_kills += events.kills
         self.life_prey_score += self._credit_to_killers(events, events.score_at_death)
+        self.life_corpse_eaten += events.corpse_eaten
         stats = self._finished_learner_lives(events)
 
         self._start_new_lives(events.died)
@@ -171,6 +175,7 @@ class SelfPlayArena:
         )
         reward += config.kill_bonus * events.kills
         reward += config.kill_bonus_per_log_victim_score * self._credit_to_killers(events, self._log_size(events.score_at_death))
+        reward += config.corpse_food_per_score * events.corpse_eaten
         reward += config.alive_bonus * ~events.died
         death_penalty = config.death_base + config.death_per_log_score * self._log_size(events.score_at_death)
         return reward - death_penalty * events.died
@@ -203,6 +208,7 @@ class SelfPlayArena:
             length=pick(self.life_steps),
             kills=pick(self.life_kills),
             prey_score=pick(self.life_prey_score),
+            corpse_eaten=pick(self.life_corpse_eaten),
             killed_by_role=pick(killer_role),
         )
 
@@ -211,6 +217,7 @@ class SelfPlayArena:
         self.life_steps.masked_fill_(died, 0)
         self.life_kills.masked_fill_(died, 0)
         self.life_prey_score.masked_fill_(died, 0)
+        self.life_corpse_eaten.masked_fill_(died, 0)
         self.spawn_score = torch.where(died, self.arena.score, self.spawn_score)
         policy_died = died[:, : self.policy_slots.numel()]
         self.previous_actions[..., 0].masked_fill_(policy_died, STRAIGHT_ACTION)
