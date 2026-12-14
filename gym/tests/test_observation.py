@@ -1,9 +1,12 @@
 import math
+from dataclasses import replace
 
 import torch
 
 from slither_gym.config import ObservationConfig
-from slither_gym.observation import FOOD, NUM_SCALARS, OTHER_BODY, OTHER_HEAD, OUTSIDE, OWN_BODY, ObservationEncoder
+from slither_gym.observation import (
+    FOOD, NUM_CHANNELS, NUM_SCALARS, OTHER_BODY, OTHER_HEAD, OUTSIDE, OWN_BODY, ObservationEncoder,
+)
 
 from conftest import place_food, place_snake
 
@@ -60,3 +63,25 @@ def test_arena_edge_is_marked_outside(empty_arena):
     assert grid[OUTSIDE, -1].mean() == 0.0
     assert scalars.shape == (NUM_SCALARS,)
     assert 0.0 < scalars[4].item() < 0.5  # border distance
+
+
+def test_fine_view_zooms_in_on_the_same_scene(empty_arena):
+    place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_food(empty_arena, 0, 0, (200.0, 0.0), value=3.0)
+    place_food(empty_arena, 0, 1, (500.0, 0.0), value=3.0)
+    grid, _ = encode_for_slot_zero(empty_arena)
+    assert grid.shape[0] == 2 * NUM_CHANNELS
+    coarse_rows = occupied_cells(grid[FOOD])[:, 0].tolist()
+    fine_rows = occupied_cells(grid[NUM_CHANNELS + FOOD])[:, 0].tolist()
+    assert len(coarse_rows) == 2
+    # Only the near food fits in the fine view, drawn further from the centre than in the coarse one.
+    assert fine_rows == [math.floor((CONFIG.fine_view_radius - 200.0) / (2 * CONFIG.fine_view_radius / CONFIG.grid_size))]
+    assert CONFIG.grid_size / 2 - fine_rows[0] > CONFIG.grid_size / 2 - max(coarse_rows)
+    assert grid[NUM_CHANNELS + OWN_BODY].sum() > 0
+
+
+def test_fine_view_can_be_disabled(empty_arena):
+    place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0)
+    encoder = ObservationEncoder(replace(CONFIG, fine_view_radius=0.0), empty_arena.config.boost_min_score)
+    grid, _ = encoder.encode(empty_arena.snapshot(), torch.tensor([0]))
+    assert grid.shape[2] == NUM_CHANNELS

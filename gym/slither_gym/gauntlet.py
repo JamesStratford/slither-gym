@@ -1,0 +1,259 @@
+"""Rate checkpoints on a fixed yardstick, so progress compares within and across runs.
+
+Scores logged during training depend on the opponent pool, which gets stronger as training
+goes on, so they can fall while the policy improves. The gauntlet plays checkpoints under
+fixed conditions instead:
+
+    solo     each checkpoint alone among scripted bots. The numbers are absolute: they
+             compare across gauntlet runs as long as the settings match.
+    league   every checkpoint in the same worlds, plus bots. Elo ratings come from who
+             killed whom (a Bradley-Terry fit), with the bots anchored at 1000.
+
+Rates are per 1,000 snake-decisions rather than per life: lives often outlast the gauntlet,
+and per-life averages would only count the short ones.
+
+    uv run slither-gauntlet runs/a/checkpoints/update_000100.pt runs/b/checkpoints/latest.pt
+    uv run slither-gauntlet --run runs/gpu-run-1 --every 200 --output gauntlet.json
+"""
+
+import argparse
+import json
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+import torch
+
+from slither_gym.checkpoint import load_policy
+from slither_gym.config import ObservationConfig, TrainConfig
+from slither_gym.env import SelfPlayArena
+from slither_gym.network import ActorCritic
+from slither_gym.observation import ObservationEncoder
+from slither_gym.sim import DecisionEvents, Snapshot
+
+BOT_ELO = 1000.0
+MAX_LEAGUE_SNAKES = 12  # of 16 slots, so at least 4 bots remain as the rating anchor
+
+
+@dataclass
+class Contestant:
+    name: str
+    policy: ActorCritic
+    observation: ObservationConfig
+
+    @classmethod
+    def load(cls, path: Path, device: torch.device) -> "Contestant":
+        policy, config = load_policy(path, device)
+        return cls(_checkpoint_name(path), policy, config.observation)
+
+
+@dataclass
+class GauntletSettings:
+    worlds: int = 32
+    steps: int = 4500  # 10 minutes of game time at 7.5 decisions/s
+    solo_snakes: int = 4  # per world, for each checkpoint's solo match
+    seed: int = 1
+    deterministic: bool = False  # sampled actions are what training optimises
+    compile: bool = False
+
+
+@dataclass
+class ContestantResult:
+    name: str
+    score_held: float  # mean score of its snakes over every decision: the headline number
+    score_at_death: float
+    kills_per_1k: float
+    prey_score_per_1k: float  # total score of the snakes it killed: what a predator maximises
+    deaths_per_1k: float
+    elo: float
+
+
+@dataclass
+class MatchResult:
+    contestants: list[ContestantResult]
+    kills: list[list[float]]  # [killer][victim]; the last row and column are the bots
+
+
+def play_match(contestants: list[Contestant], snakes_each: int, settings: GauntletSettings,
+               device: torch.device) -> MatchResult:
+    """Play `contestants` together, `snakes_each` slots per world each, the other slots bots."""
+    torch.manual_seed(settings.seed)
+    env = SelfPlayArena(_match_config(len(contestants) * snakes_each, settings), device, compile=settings.compile)
+    encoders = [
+        ObservationEncoder(contestant.observation, env.config.boost_min_score, compile=settings.compile)
+        for contestant in contestants
+    ]
+    slots = torch.arange(len(contestants) * snakes_each, device=device).view(len(contestants), snakes_each)
+    tally = _Tally(len(contestants), snakes_each, env.config.snakes_per_world, device)
+
+    env.reset()
+    with torch.no_grad():
+        for _ in range(settings.steps):
+            snapshot = env.arena.snapshot()
+            actions = torch.cat([
+                _choose_actions(contestant, encoder, snapshot, contestant_slots, settings.deterministic)
+                for contestant, encoder, contestant_slots in zip(contestants, encoders, slots)
+            ], dim=1)
+            tally.record_scores(snapshot.score, snapshot.alive)
+            tally.record_events(env.advance(actions).events)
+    return tally.result([contestant.name for contestant in contestants])
+
+
+def run_gauntlet(contestants: list[Contestant], settings: GauntletSettings, device: torch.device,
+                 solo: bool = True, league: bool = True) -> dict:
+    report: dict = {"settings": asdict(settings)}
+    if solo:
+        report["solo"] = []
+        for contestant in contestants:
+            result = play_match([contestant], settings.solo_snakes, settings, device)
+            report["solo"].append(asdict(result.contestants[0]))
+            print_results(f"solo: {contestant.name}", result.contestants)
+    if league and len(contestants) > 1:
+        if len(contestants) > MAX_LEAGUE_SNAKES:
+            raise ValueError(f"the league fits at most {MAX_LEAGUE_SNAKES} checkpoints")
+        result = play_match(contestants, MAX_LEAGUE_SNAKES // len(contestants), settings, device)
+        report["league"] = asdict(result)
+        print_results("league", sorted(result.contestants, key=lambda entry: -entry.elo))
+    return report
+
+
+def bradley_terry_elo(wins: torch.Tensor, anchor: int, prior: float = 0.5, iterations: int = 500) -> list[float]:
+    """Elo ratings from a pairwise win matrix `wins[i, j]` (i beat j), `anchor` rated BOT_ELO.
+
+    `prior` adds that many wins each way between every pair, so a player who never lost (or
+    never met another) gets a finite rating instead of infinity.
+    """
+    players = wins.shape[0]
+    off_diagonal = 1.0 - torch.eye(players, dtype=torch.float64)
+    wins = (wins.double().cpu() + prior) * off_diagonal
+    games = wins + wins.T
+    strength = torch.ones(players, dtype=torch.float64)
+    for _ in range(iterations):  # minorize-maximize updates (Hunter, 2004)
+        strength = wins.sum(1) / (games / (strength[:, None] + strength[None, :])).sum(1)
+        strength = strength / strength[anchor]
+    return (BOT_ELO + 400.0 * torch.log10(strength)).tolist()
+
+
+def print_results(title: str, results: list[ContestantResult]) -> None:
+    width = max(len(result.name) for result in results)
+    print(f"\n{title}")
+    print(f"  {'checkpoint':<{width}}  {'score held':>10}  {'at death':>9}  {'kills/1k':>8}  {'prey/1k':>8}  "
+          f"{'deaths/1k':>9}  {'elo':>6}")
+    for result in results:
+        print(f"  {result.name:<{width}}  {result.score_held:10.0f}  {result.score_at_death:9.0f}  "
+              f"{result.kills_per_1k:8.2f}  {result.prey_score_per_1k:8.0f}  {result.deaths_per_1k:9.2f}  "
+              f"{result.elo:6.0f}", flush=True)
+
+
+class _Tally:
+    """Per-team sums on the GPU. Teams are the contestants in order, then the bots."""
+
+    def __init__(self, contestants: int, snakes_each: int, snakes_per_world: int, device: torch.device):
+        self.teams = contestants + 1
+        self.bots = contestants
+        self.team_of_slot = torch.full((snakes_per_world,), self.bots, device=device)
+        self.team_of_slot[: contestants * snakes_each] = torch.arange(contestants, device=device).repeat_interleave(
+            snakes_each
+        )
+        zeros = lambda: torch.zeros(self.teams, device=device)
+        self.snake_steps, self.score_sum = zeros(), zeros()
+        self.deaths, self.score_at_death_sum, self.prey_score = zeros(), zeros(), zeros()
+        self.kills = torch.zeros(self.teams, self.teams, device=device)
+
+    def record_scores(self, score: torch.Tensor, alive: torch.Tensor) -> None:
+        self.snake_steps += self._per_team(alive.float())
+        self.score_sum += self._per_team(score * alive)
+
+    def record_events(self, events: DecisionEvents) -> None:
+        died = events.died.float()
+        self.deaths += self._per_team(died)
+        self.score_at_death_sum += self._per_team(events.score_at_death * died)
+        killed = (events.died & (events.killed_by >= 0)).float()
+        killer_team = self.team_of_slot[events.killed_by.clamp_min(0)]
+        pair = killer_team * self.teams + self.team_of_slot.expand_as(killer_team)
+        self.kills += torch.bincount(pair.flatten(), killed.flatten(), self.teams**2).view(self.teams, self.teams)
+        prey = (events.score_at_death * killed).flatten()
+        self.prey_score += torch.bincount(killer_team.flatten(), prey, self.teams)
+
+    def _per_team(self, values: torch.Tensor) -> torch.Tensor:
+        team = self.team_of_slot.expand_as(values)
+        return torch.bincount(team.flatten(), values.flatten().float(), self.teams)
+
+    def result(self, names: list[str]) -> MatchResult:
+        elo = bradley_terry_elo(self.kills, anchor=self.bots)
+        snake_steps = self.snake_steps.clamp_min(1.0)
+        per_1k = lambda counts: (1000.0 * counts / snake_steps).tolist()
+        score_held = (self.score_sum / snake_steps).tolist()
+        score_at_death = (self.score_at_death_sum / self.deaths.clamp_min(1.0)).tolist()
+        kills, prey, deaths = per_1k(self.kills.sum(1)), per_1k(self.prey_score), per_1k(self.deaths)
+        contestants = [
+            ContestantResult(name, score_held[team], score_at_death[team], kills[team], prey[team], deaths[team],
+                             elo[team])
+            for team, name in enumerate(names)
+        ]
+        return MatchResult(contestants, self.kills.tolist())
+
+
+def _choose_actions(contestant: Contestant, encoder: ObservationEncoder, snapshot: Snapshot,
+                    slots: torch.Tensor, deterministic: bool) -> torch.Tensor:
+    grid, scalars = encoder.encode(snapshot, slots)
+    worlds = grid.shape[0]
+    device = grid.device
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+        actions, _, _ = contestant.policy.act(grid.flatten(0, 1), scalars.flatten(0, 1), deterministic=deterministic)
+    return actions.view(worlds, slots.numel(), 2)
+
+
+def _match_config(policy_snakes: int, settings: GauntletSettings) -> TrainConfig:
+    """Default game and arena rules, so results don't depend on how each checkpoint was trained."""
+    config = TrainConfig()
+    arena = replace(config.arena, num_worlds=settings.worlds,
+                    learner_snakes_per_world=policy_snakes, opponent_snakes_per_world=0)
+    return replace(config, arena=arena)
+
+
+def _checkpoint_name(path: Path) -> str:
+    if path.parent.name == "checkpoints":
+        return f"{path.parent.parent.name}/{path.stem}"
+    return path.stem
+
+
+def checkpoints_in_run(run_dir: Path, every: int) -> list[Path]:
+    """The run's update_*.pt checkpoints whose update is a multiple of `every`, plus the newest."""
+    paths = sorted((run_dir / "checkpoints").glob("update_*.pt"))
+    if not paths:
+        raise FileNotFoundError(f"no update_*.pt checkpoints in {run_dir / 'checkpoints'}")
+    update = lambda path: int(path.stem.removeprefix("update_"))
+    chosen = [path for path in paths if every <= 0 or update(path) % every == 0]
+    return chosen if chosen and chosen[-1] == paths[-1] else chosen + [paths[-1]]
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("checkpoints", nargs="*", type=Path)
+    parser.add_argument("--run", type=Path, help="add this run's checkpoints")
+    parser.add_argument("--every", type=int, default=0, help="with --run: only updates that are multiples of this")
+    parser.add_argument("--worlds", type=int, default=GauntletSettings.worlds)
+    parser.add_argument("--steps", type=int, default=GauntletSettings.steps, help="decisions per match")
+    parser.add_argument("--seed", type=int, default=GauntletSettings.seed)
+    parser.add_argument("--deterministic", action="store_true", help="take the most likely action")
+    parser.add_argument("--compile", action="store_true", help="compile the simulator (faster for long matches)")
+    parser.add_argument("--no-solo", action="store_true")
+    parser.add_argument("--no-league", action="store_true")
+    parser.add_argument("--output", type=Path, help="also write the results as JSON")
+    parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    args = parser.parse_args(argv)
+
+    paths = list(args.checkpoints) + (checkpoints_in_run(args.run, args.every) if args.run else [])
+    if not paths:
+        parser.error("give checkpoint paths and/or --run")
+    device = torch.device(args.device)
+    settings = GauntletSettings(worlds=args.worlds, steps=args.steps, seed=args.seed,
+                                deterministic=args.deterministic, compile=args.compile)
+    contestants = [Contestant.load(path, device) for path in paths]
+    report = run_gauntlet(contestants, settings, device, solo=not args.no_solo, league=not args.no_league)
+    if args.output:
+        args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
+
+
+if __name__ == "__main__":
+    main()

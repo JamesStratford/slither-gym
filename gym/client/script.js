@@ -6,7 +6,7 @@
 // @match        http://slither.io/*
 // @run-at       document-end
 // @grant        unsafeWindow
-// @version      0.4.0
+// @version      0.6.0
 // ==/UserScript==
 
 // Payload format is documented in gym/slither_gym/bridge.py. Field names below (slither,
@@ -17,7 +17,8 @@ const BRIDGE_URL = 'ws://127.0.0.1:10043';
 const FRAMES_PER_DECISION = 8;   // the simulator decides 7.5 times per second
 const VIEW_DISTANCE = 2500;      // covers the policy's view at its widest zoom (1700 radius, corners)
 const STEER_DISTANCE = 300;      // virtual mouse distance from the head, in screen pixels
-const AUTO_RESPAWN_MS = 3000;
+const MENU_PAUSE_MS = 1000;      // time on the menu before pressing Play again
+const JOIN_TIMEOUT_MS = 15000;   // after pressing Play, how long to wait for our snake before pressing again
 const DEFAULT_ARENA_RADIUS = 21600;
 const SERVER_CONSTANTS = ['nsp1', 'nsp2', 'nsp3', 'mamu', 'spangdv', 'cst', 'default_msl', 'mscps', 'grd', 'flux_grd', 'protocol_version'];
 
@@ -130,20 +131,39 @@ const steer = () => {
     setAcceleration(boost ? 1 : 0);
 };
 
-let respawnScheduled = false;
-const scheduleRespawn = () => {
-    if (respawnScheduled || typeof connect !== 'function') return;
-    respawnScheduled = true;
-    targetAngle = null;
-    constantsSent = false;
-    setTimeout(() => { respawnScheduled = false; connect(); }, AUTO_RESPAWN_MS);
+// After a death the client fades back to the menu and only then resets dead_mtm to -1. A join
+// started before that is undone when the fade finishes, so press Play the way a person would once
+// the menu is back: the client connects by itself. Only after a first game, so loading the page
+// doesn't start one.
+let hasPlayed = false;
+let menuSince = null;
+let playPressedAt = null;  // between a finished join and our snake appearing, the game also looks idle
+
+const backAtMenu = () => pageWindow.dead_mtm === -1 && !pageWindow.want_play && !pageWindow.connecting;
+
+const pressPlayOnceBackAtMenu = () => {
+    const joining = playPressedAt !== null && Date.now() - playPressedAt < JOIN_TIMEOUT_MS;
+    if (!hasPlayed || joining || !backAtMenu()) {
+        menuSince = null;
+        return;
+    }
+    if (menuSince === null) menuSince = Date.now();
+    if (Date.now() - menuSince < MENU_PAUSE_MS) return;
+    menuSince = null;
+    pageWindow.play_btn.elem.onclick();
+    // The click is ignored while the button is disabled; then the next pause tries again.
+    if (pageWindow.want_play) playPressedAt = Date.now();
 };
 
 const onRedraw = () => {
     if (!slither || slither.dead) {
-        scheduleRespawn();
+        targetAngle = null;
+        constantsSent = false;
+        pressPlayOnceBackAtMenu();
         return;
     }
+    hasPlayed = true;
+    playPressedAt = null;
     if (++frame % FRAMES_PER_DECISION === 0) sendState();
     steer();
 };

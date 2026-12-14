@@ -79,6 +79,7 @@ class EpisodeStatsAccumulator:
     def reset(self) -> None:
         zero = lambda: torch.zeros((), device=self.device)
         self.count, self.score, self.growth, self.length, self.kills = zero(), zero(), zero(), zero(), zero()
+        self.prey_score = zero()
         self.best_score = zero()
         self.deaths_by_role = torch.zeros(len(ROLE_NAMES), device=self.device)
 
@@ -89,6 +90,7 @@ class EpisodeStatsAccumulator:
         self.growth += (stats.growth * finished).sum()
         self.length += (stats.length * finished).sum()
         self.kills += (stats.kills * finished).sum()
+        self.prey_score += (stats.prey_score * finished).sum()
         self.best_score = torch.maximum(self.best_score, (stats.final_score * finished).max())
         self.deaths_by_role += torch.bincount(stats.killed_by_role.flatten(), finished.flatten(), len(ROLE_NAMES))
 
@@ -100,6 +102,7 @@ class EpisodeStatsAccumulator:
             "episode/growth": self.growth.item() / count,
             "episode/length": self.length.item() / count,
             "episode/kills": self.kills.item() / count,
+            "episode/prey_score": self.prey_score.item() / count,
             "episode/best_score": self.best_score.item(),
         }
         for role, deaths in zip(ROLE_NAMES, self.deaths_by_role.tolist()):
@@ -348,7 +351,7 @@ class PPOTrainer:
             f"sps {metrics['time/steps_per_second']:7.0f} | "
             f"score {metrics['episode/final_score']:7.1f} growth {metrics['episode/growth']:7.1f} "
             f"best {metrics['episode/best_score']:7.0f} | len {metrics['episode/length']:6.1f} | "
-            f"kills {metrics['episode/kills']:.3f} | boost {metrics['rollout/boost_rate']:.2f} | "
+            f"kills {metrics['episode/kills']:.3f} prey {metrics['episode/prey_score']:6.0f} | boost {metrics['rollout/boost_rate']:.2f} | "
             f"ent {metrics['loss/entropy']:.2f} kl {metrics['loss/approx_kl']:.4f} "
             f"ev {metrics['loss/explained_variance']:.2f}",
             flush=True,

@@ -7,19 +7,19 @@ from dataclasses import dataclass, field
 class GameConstants:
     """Movement constants the game server sends when you join (init packet).
 
-    Defaults are the fallbacks in the current browser client. The live server may send
-    different values: the userscript reports them on connect and the bridge prints them,
-    so they can be copied here (e.g. --game.base_speed 5.39).
+    Speeds and the growth-table size are what the live server sent on 2026-12-14 (the
+    client's built-in fallbacks are 4.25 / 0.5 / 12 / 411). The userscript reports the
+    server's values on every join and the bridge warns when a checkpoint's differ.
     """
 
-    base_speed: float = 4.25  # nsp1: cruise speed = base + per_scale * scale (client units / 4 per frame)
-    speed_per_scale: float = 0.5  # nsp2
-    boost_speed: float = 12.0  # nsp3
+    base_speed: float = 5.39  # nsp1: cruise speed = base + per_scale * scale (client units / 4 per frame)
+    speed_per_scale: float = 0.4  # nsp2
+    boost_speed: float = 14.0  # nsp3
     turn_per_frame: float = 0.033  # mamu: rad per 8 ms frame before size/speed factors
     turn_speed_divisor: float = 4.8  # spangdv: snakes slower than this turn proportionally slower
     body_tightening: float = 0.43  # cst: pull of each body point toward its newer neighbour per new point
     segment_spacing: float = 42.0  # msl: distance between consecutive new body points
-    growth_table_segments: int = 411  # mscps: segment count where growth tables flatten out
+    growth_table_segments: int = 430  # mscps: segment count where growth tables flatten out
     steering_resolution: int = 251  # the client sends the wanted heading as one of this many directions
 
 
@@ -74,6 +74,9 @@ class ArenaConfig:
 class ObservationConfig:
     grid_size: int = 64
     view_radius: float = 1000.0  # at the smallest size
+    # Second, zoomed-in view around the head (0 disables it). At 300 a cell is ~9 units,
+    # finer than the thinnest body (29), so gaps worth threading through are visible.
+    fine_view_radius: float = 300.0
     # Widen the view as the snake grows, like the game client's camera zoom (up to ~1.7x).
     zoom_with_size: bool = True
     # Points drawn per body gap. Tightened bodies settle ~24 units apart, under the smallest
@@ -83,10 +86,21 @@ class ObservationConfig:
 
 @dataclass
 class RewardConfig:
-    growth_per_score: float = 0.01
+    """Tuned for a predator: kills, especially of big snakes, are worth more than getting big.
+
+    Growth pays on a log scale, so doubling from 20 to 40 is worth the same as from 2,000 to
+    4,000: growing matters early, then stops paying for itself. A kill is worth
+    `kill_bonus + kill_bonus_per_log_victim_score * ln(victim score / start score)`:
+    about 1 for a fresh snake and 3.3 for a 1,000-score one. The death penalty grows only
+    gently with size, so a big snake still takes the risks hunting needs.
+    """
+
+    growth_per_score: float = 0.0
+    growth_per_log_score: float = 1.0
     death_base: float = 1.0
-    death_per_log_score: float = 0.5
-    kill_bonus: float = 0.5
+    death_per_log_score: float = 0.25
+    kill_bonus: float = 1.0
+    kill_bonus_per_log_victim_score: float = 0.5
     alive_bonus: float = 0.0
 
 

@@ -9,7 +9,7 @@ from torch import nn
 from torch.distributions import Categorical
 
 from slither_gym.env import NUM_BOOST, NUM_TURNS
-from slither_gym.observation import NUM_CHANNELS, NUM_SCALARS
+from slither_gym.observation import NUM_SCALARS
 
 
 class ResidualBlock(nn.Module):
@@ -34,10 +34,10 @@ class DownsampleStage(nn.Module):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, grid_size: int, stage_channels=(32, 64, 64), hidden_size: int = 512):
+    def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512):
         super().__init__()
         self.grid_size = grid_size
-        stages, in_channels = [], NUM_CHANNELS
+        stages, in_channels = [], input_channels
         for out_channels in stage_channels:
             stages.append(DownsampleStage(in_channels, out_channels))
             in_channels = out_channels

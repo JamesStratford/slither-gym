@@ -7,18 +7,27 @@ import torch
 
 from slither_gym.config import ArenaConfig, GameConstants, ObservationConfig, PPOConfig, RewardConfig, TrainConfig
 from slither_gym.network import ActorCritic
+from slither_gym.observation import observation_channels
+
+# Fields added after checkpoints already existed, with the value that reproduces what those
+# checkpoints were trained with (new runs get the dataclass default instead).
+_LEGACY_DEFAULTS = {
+    "observation": {"fine_view_radius": 0.0},
+    "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0},
+}
 
 
 def config_from_dict(data: dict) -> TrainConfig:
-    def tuples(section: dict) -> dict:
-        return {key: tuple(value) if isinstance(value, list) else value for key, value in section.items()}
+    def section(name: str) -> dict:
+        values = {**_LEGACY_DEFAULTS.get(name, {}), **data.get(name, {})}
+        return {key: tuple(value) if isinstance(value, list) else value for key, value in values.items()}
 
     return TrainConfig(
-        game=GameConstants(**tuples(data.get("game", {}))),
-        arena=ArenaConfig(**tuples(data["arena"])),
-        observation=ObservationConfig(**tuples(data["observation"])),
-        reward=RewardConfig(**tuples(data["reward"])),
-        ppo=PPOConfig(**tuples(data["ppo"])),
+        game=GameConstants(**section("game")),
+        arena=ArenaConfig(**section("arena")),
+        observation=ObservationConfig(**section("observation")),
+        reward=RewardConfig(**section("reward")),
+        ppo=PPOConfig(**section("ppo")),
     )
 
 
@@ -27,7 +36,7 @@ def config_to_dict(config: TrainConfig) -> dict:
 
 
 def build_policy(config: TrainConfig) -> ActorCritic:
-    return ActorCritic(config.observation.grid_size)
+    return ActorCritic(config.observation.grid_size, observation_channels(config.observation))
 
 
 def load_policy(path: str | Path, device: torch.device | str) -> tuple[ActorCritic, TrainConfig]:

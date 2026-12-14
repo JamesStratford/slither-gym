@@ -58,7 +58,7 @@ def test_bridge_observation_matches_simulator_observation():
 
 def test_constant_mismatches_name_the_flags_to_retrain_with():
     trained = GameConstants()
-    live = {"nsp1": 5.39, "nsp2": trained.speed_per_scale, "cst": trained.body_tightening, "grd": 21600}
+    live = {"nsp1": 6.5, "nsp2": trained.speed_per_scale, "cst": trained.body_tightening, "grd": 21600}
     mismatches = constant_mismatches(live, trained)
     assert len(mismatches) == 1
-    assert mismatches[0].startswith("--game.base_speed 5.39")
+    assert mismatches[0].startswith("--game.base_speed 6.5")

@@ -17,7 +17,7 @@ import torch
 
 from slither_gym import bots
 from slither_gym.config import TrainConfig
-from slither_gym.observation import NUM_CHANNELS, NUM_SCALARS, ObservationEncoder
+from slither_gym.observation import NUM_SCALARS, ObservationEncoder
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
 TURN_OFFSETS = (-math.pi / 2, -math.pi / 4, -math.pi / 8, -math.pi / 16, 0.0,
@@ -48,7 +48,15 @@ class EpisodeStats:
     growth: torch.Tensor
     length: torch.Tensor
     kills: torch.Tensor
+    prey_score: torch.Tensor  # total score of the snakes this life killed
     killed_by_role: torch.Tensor  # role index from ROLE_NAMES
+
+
+@dataclass
+class StepOutcome:
+    reward: torch.Tensor  # (B, S)
+    events: DecisionEvents  # every slot's deaths and kills, before respawning
+    stats: EpisodeStats
 
 
 BORDER_ROLE = 3
@@ -85,6 +93,7 @@ class SelfPlayArena:
         self.previous_actions[..., 0] = STRAIGHT_ACTION
         self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
         self.life_kills = torch.zeros_like(self.life_steps)
+        self.life_prey_score = torch.zeros_like(self.life_steps)  # total score of the snakes killed
         self.spawn_score = torch.zeros_like(self.life_steps)
 
     @property
@@ -95,6 +104,7 @@ class SelfPlayArena:
         self.arena.reset()
         self.life_steps.zero_()
         self.life_kills.zero_()
+        self.life_prey_score.zero_()
         self.spawn_score.copy_(self.arena.score)
         return self.observe()
 
@@ -106,11 +116,17 @@ class SelfPlayArena:
 
     def _empty_observation(self) -> Observation:
         size = self.encoder.config.grid_size
-        grid = torch.zeros(self.num_worlds, 0, NUM_CHANNELS, size, size, dtype=torch.uint8, device=self.device)
+        channels = self.encoder.num_channels
+        grid = torch.zeros(self.num_worlds, 0, channels, size, size, dtype=torch.uint8, device=self.device)
         return Observation(grid, torch.zeros(self.num_worlds, 0, NUM_SCALARS, device=self.device))
 
     def step(self, policy_actions: torch.Tensor) -> tuple[Observation, torch.Tensor, torch.Tensor, EpisodeStats]:
         """Apply actions (B, learners + opponents, 2); return obs, reward (B, S), done (B, S), stats."""
+        outcome = self.advance(policy_actions)
+        return self.observe(), outcome.reward, outcome.events.died, outcome.stats
+
+    def advance(self, policy_actions: torch.Tensor) -> "StepOutcome":
+        """Like `step`, without encoding observations: for callers that encode their own."""
         policy_actions = self._apply_sticky_actions(policy_actions)
         target_heading, boost = self._targets_for_all_slots(policy_actions)
         events = self.arena.step(target_heading, boost)
@@ -118,10 +134,11 @@ class SelfPlayArena:
         reward = self._reward(events)
         self.life_steps += 1
         self.life_kills += events.kills
+        self.life_prey_score += self._credit_to_killers(events, events.score_at_death)
         stats = self._finished_learner_lives(events)
 
         self._start_new_lives(events.died)
-        return self.observe(), reward, events.died, stats
+        return StepOutcome(reward, events, stats)
 
     def _apply_sticky_actions(self, actions: torch.Tensor) -> torch.Tensor:
         sticky = torch.rand(actions.shape[:2], device=self.device)
@@ -147,12 +164,28 @@ class SelfPlayArena:
 
     def _reward(self, events: DecisionEvents) -> torch.Tensor:
         config = self.reward_config
+        final_score = torch.where(events.died, events.score_at_death, self.arena.score)
         reward = config.growth_per_score * events.score_gain
+        reward += config.growth_per_log_score * (
+            torch.log(final_score.clamp_min(1.0)) - torch.log((final_score - events.score_gain).clamp_min(1.0))
+        )
         reward += config.kill_bonus * events.kills
+        reward += config.kill_bonus_per_log_victim_score * self._credit_to_killers(events, self._log_size(events.score_at_death))
         reward += config.alive_bonus * ~events.died
-        size_at_death = torch.log(events.score_at_death.clamp_min(self.config.start_score) / self.config.start_score)
-        death_penalty = config.death_base + config.death_per_log_score * size_at_death
+        death_penalty = config.death_base + config.death_per_log_score * self._log_size(events.score_at_death)
         return reward - death_penalty * events.died
+
+    def _log_size(self, score: torch.Tensor) -> torch.Tensor:
+        """ln(score / start score), 0 for snakes at or below the starting size."""
+        start = self.config.start_score
+        return torch.log(score.clamp_min(start) / start)
+
+    @staticmethod
+    def _credit_to_killers(events: DecisionEvents, victim_values: torch.Tensor) -> torch.Tensor:
+        """Sum `victim_values` (B, S) of each killed snake into its killer's slot."""
+        killed = events.died & (events.killed_by >= 0)
+        credit = torch.zeros_like(victim_values)
+        return credit.scatter_add_(1, events.killed_by.clamp_min(0), victim_values * killed)
 
     def _finished_learner_lives(self, events: DecisionEvents) -> EpisodeStats:
         learners = slice(0, self.num_learners)
@@ -169,6 +202,7 @@ class SelfPlayArena:
             growth=pick(events.score_at_death - self.spawn_score),
             length=pick(self.life_steps),
             kills=pick(self.life_kills),
+            prey_score=pick(self.life_prey_score),
             killed_by_role=pick(killer_role),
         )
 
@@ -176,6 +210,7 @@ class SelfPlayArena:
         self.arena.respawn(died)
         self.life_steps.masked_fill_(died, 0)
         self.life_kills.masked_fill_(died, 0)
+        self.life_prey_score.masked_fill_(died, 0)
         self.spawn_score = torch.where(died, self.arena.score, self.spawn_score)
         policy_died = died[:, : self.policy_slots.numel()]
         self.previous_actions[..., 0].masked_fill_(policy_died, STRAIGHT_ACTION)

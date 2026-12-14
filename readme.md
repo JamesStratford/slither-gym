@@ -19,10 +19,10 @@ speed, turn and body constants are sent by the server when you join, so they liv
 
 | Mechanic | Model | Source |
 | --- | --- | --- |
-| Speed | cruise `(nsp1 + nsp2·scale)/4` units per 8 ms frame, boost `nsp3/4` (defaults 4.25, 0.5, 12) | client |
+| Speed | cruise `(nsp1 + nsp2·scale)/4` units per 8 ms frame, boost `nsp3/4` (5.39, 0.4, 14 as the live server sent them) | client + live server |
 | Turning | `mamu`·`(0.13 + 0.87·((7 − scale)/6)²)`·`min(1, speed/spangdv)` rad per frame toward the wanted heading | client |
 | Steering | wanted heading quantised to 251 directions, as the client sends it | client |
-| Growth | `fmlts`/`fpsls` tables map score to segments (score 10 = 2 segments, flat past `mscps` = 411) | client |
+| Growth | `fmlts`/`fpsls` tables map score to segments (score 10 = 2 segments, flat past `mscps` = 430 on the live server) | client + live server |
 | Size | `scale = min(6, 1 + (segments − 2)/106)`, body width `29·scale` | client |
 | Body | a new point every `msl` = 42 units; each new point pulls older points toward their newer neighbour by `cst` = 0.43 (ramping in over the 4th–7th newest), so bodies tighten and cut corners, settling ~24 units apart | client |
 | View | widens as the snake grows, following the client camera zoom (`gsc`), up to ~1.7× | client |
@@ -39,15 +39,23 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 
 ## Environment
 
-- **Observation**: egocentric 6×64×64 grid that rotates with the snake, so "ahead" is
-  always up. Channels: food, other bodies (thickness), other heads (boosting or not),
-  relative size of others, own body, outside the arena. Eight scalars add score, size,
+- **Observation**: egocentric 12×64×64 grid that rotates with the snake, so "ahead" is
+  always up. It stacks two views of the same six channels: a coarse one (radius 1000) to
+  plan with and a fine one (radius 300, ~9 units per cell) that resolves the gaps between
+  bodies, which matter when dodging, cutting off and coiling. Both widen as the snake grows,
+  like the game's camera. Channels: food, other bodies (thickness), other heads (boosting or
+  not), relative size of others, own body, outside the arena. Eight scalars add score, size,
   boost availability, border distance and direction to the centre.
+  `--observation.fine_view_radius 0` turns the fine view off (older checkpoints load that way).
 - **Action**: `MultiDiscrete([9, 2])`: a heading offset of 0, ±π/16, ±π/8, ±π/4 or ±π/2 from
   the current heading, and boost on/off. The snake turns toward the target at its size-limited
   turn rate, the same as steering at the cursor in the real game.
-- **Reward**: `0.01 × Δscore` (boosting costs score) `+ 0.5` per kill, minus
-  `1 + 0.5·ln(score/10)` on death, so losing a big snake hurts more.
+- **Reward** (tuned for a predator, `--reward.*`): growth pays `ln(new score / old score)`,
+  so doubling is worth the same at any size and getting huge stops paying. A kill pays
+  `1 + 0.5·ln(victim score/10)`: 1 for a fresh snake, 3.3 for a 1,000-score one. Death costs
+  `1 + 0.25·ln(score/10)`, gentle enough that a big snake still takes the risks hunting needs.
+  Training logs `episode/prey_score` (total score of the snakes a life killed), and the
+  gauntlet reports it per 1,000 decisions.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
   it spawns: a strategy plus randomised caution and boldness. Strategies
@@ -104,9 +112,28 @@ Useful TensorBoard curves: `episode/final_score`, `episode/length`, `death_cause
 (who kills the learner: border, bots, past selves or current selves) and
 `loss/explained_variance`.
 
+### Measuring strength: the gauntlet
+
+Training scores depend on the opponent pool, which strengthens as training goes on, so
+they can fall while the policy improves. The gauntlet plays checkpoints under fixed rules:
+
+```bash
+uv run slither-gauntlet --run runs/first --every 200            # a run's progress
+uv run slither-gauntlet runs/a/checkpoints/latest.pt runs/b/checkpoints/latest.pt --output ab.json
+```
+
+- **solo**: each checkpoint alone among scripted bots. The numbers are absolute, so they
+  compare across gauntlet runs with the same settings.
+- **league**: all checkpoints in the same worlds, plus bots. Elo comes from who killed whom
+  (a Bradley-Terry fit), with the bots fixed at 1000.
+
+The headline number is *score held*: the mean score of a checkpoint's snakes across every
+decision. Kills and deaths are per 1,000 snake-decisions, since lives often outlast a match.
+
 ### Memory
 
-Default settings (128 worlds, 64-step rollouts, minibatch 4096) should need roughly 7 GB of VRAM (an estimate; not yet measured on an idle GPU).
+Rollouts store observations as uint8: 12×64×64 is 48 KB per sample, so the default 128
+worlds × 8 learners × 64 steps hold 3.2 GB, and a 256-world run with 64-step rollouts holds 6.4 GB.
 If the GPU is shared, for example with a game running, lower `--arena.num_worlds` and
 `--ppo.minibatch_size`. On Windows, overflowing VRAM spills silently into system memory
 and runs about 100× slower.
@@ -125,6 +152,7 @@ gym/
     train.py        PPO trainer
     watch.py        pygame viewer
     bridge.py       websocket server for the real game
+    gauntlet.py     checkpoint evaluation and Elo
     bench.py        throughput benchmark
   client/script.js  userscript that streams game state to the bridge
   tests/

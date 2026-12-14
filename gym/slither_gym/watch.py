@@ -23,6 +23,7 @@ from slither_gym.sim import Snapshot
 WORLD_VIEW_SIZE = 800
 PANEL_WIDTH = 420
 CHANNEL_NAMES = ("food", "other bodies", "other heads", "relative size", "own body", "outside")
+VIEW_NAMES = ("coarse view", "fine view")
 LEARNER_COLOR, OPPONENT_COLOR = (90, 220, 120), (90, 150, 255)
 STRATEGY_COLORS = ((240, 160, 60), (200, 200, 90), (230, 110, 200), (235, 70, 70), (170, 110, 240), (140, 140, 140))
 FOLLOWED_COLOR = (255, 255, 255)
@@ -137,16 +138,22 @@ class Viewer:
 
     def _draw_observation(self, observation) -> None:
         grid = observation.grid[0, self.followed].cpu()
-        cell = (PANEL_WIDTH - 30) // 2
-        for channel in range(NUM_CHANNELS):
+        views = grid.shape[0] // NUM_CHANNELS
+        columns = 2 * views  # each view is a 2-wide block of its channels
+        cell = (PANEL_WIDTH - 10 * (columns + 1)) // columns
+        for view in range(views):
+            x = WORLD_VIEW_SIZE + 10 + view * 2 * (cell + 10)
+            self.screen.blit(self.font.render(VIEW_NAMES[view], True, (230, 230, 230)), (x, 100))
+        for channel in range(grid.shape[0]):
+            view, kind = divmod(channel, NUM_CHANNELS)
             image = grid[channel].T.numpy()  # surfarray is (x, y)
             surface = pygame.surfarray.make_surface(image)
             surface.set_palette([(value, value, value) for value in range(256)])
             surface = pygame.transform.scale(surface, (cell, cell))
-            x = WORLD_VIEW_SIZE + 10 + (channel % 2) * (cell + 10)
-            y = 120 + (channel // 2) * (cell + 22)
+            x = WORLD_VIEW_SIZE + 10 + (view * 2 + kind % 2) * (cell + 10)
+            y = 120 + (kind // 2) * (cell + 22)
             self.screen.blit(surface, (x, y))
-            self.screen.blit(self.font.render(CHANNEL_NAMES[channel], True, (200, 200, 200)), (x, y + cell + 2))
+            self.screen.blit(self.font.render(CHANNEL_NAMES[kind], True, (200, 200, 200)), (x, y + cell + 2))
 
     def _draw_text(self, snapshot: Snapshot) -> None:
         score = snapshot.score[0, self.followed].item()
