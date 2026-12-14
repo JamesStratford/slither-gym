@@ -28,7 +28,7 @@ import torch
 
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import ArenaConfig, ObservationConfig, TrainConfig
-from slither_gym.env import SelfPlayArena
+from slither_gym.env import SelfPlayArena, previous_action_features
 from slither_gym.network import ActorCritic, Memory, forget
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import DecisionEvents, Snapshot
@@ -100,8 +100,10 @@ def play_match(contestants: list[Contestant], snakes_each: int, settings: Gauntl
             deciding = [step % period == 0 for period in periods]
             for index, (contestant, encoder, contestant_slots) in enumerate(zip(contestants, encoders, slots)):
                 if deciding[index]:
+                    previous = env.chosen_actions[:, contestant_slots]
                     chosen[index], memories[index] = _choose_actions(
-                        contestant, encoder, snapshot, contestant_slots, memories[index], settings.deterministic
+                        contestant, encoder, snapshot, contestant_slots, (previous, memories[index]),
+                        settings.deterministic,
                     )
             tally.record_scores(snapshot.score, snapshot.alive)
             deciding_slots = torch.tensor(deciding, device=device).repeat_interleave(snakes_each)
@@ -217,8 +219,12 @@ class _Tally:
 
 
 def _choose_actions(contestant: Contestant, encoder: ObservationEncoder, snapshot: Snapshot,
-                    slots: torch.Tensor, memory: Memory | None, deterministic: bool):
+                    slots: torch.Tensor, carried: tuple[torch.Tensor, Memory | None], deterministic: bool):
+    """Actions for one contestant's slots; `carried` is their previous actions and memory."""
+    previous, memory = carried
     grid, scalars = encoder.encode(snapshot, slots)
+    if contestant.observation.previous_action:
+        scalars = torch.cat((scalars, previous_action_features(previous)), dim=-1)
     worlds = grid.shape[0]
     device = grid.device
     with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
@@ -230,8 +236,9 @@ def _choose_actions(contestant: Contestant, encoder: ObservationEncoder, snapsho
 def _match_config(policy_snakes: int, settings: GauntletSettings) -> TrainConfig:
     """Default game and arena rules, so results don't depend on how each checkpoint was trained."""
     config = TrainConfig()
-    arena = replace(config.arena, num_worlds=settings.worlds,
-                    learner_snakes_per_world=policy_snakes, opponent_snakes_per_world=0)
+    # No action delay: the yardstick stays the same as for checkpoints trained before it existed.
+    arena = replace(config.arena, num_worlds=settings.worlds, learner_snakes_per_world=policy_snakes,
+                    opponent_snakes_per_world=0, action_delay_max=0)
     return replace(config, arena=arena)
 
 

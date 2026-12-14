@@ -46,17 +46,21 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   like the game's camera. Channels: food, other bodies (thickness), other heads (boosting or
   not), relative size of others, own body, outside the arena, and two motion channels with
   each other snake's heading relative to ours, drawn on its head. Eight scalars add score, size,
-  boost availability, border distance and direction to the centre.
+  boost availability, border distance and direction to the centre, followed by the policy's
+  previous action (turn one-hot and boost), so it knows what it has committed to while that
+  action is still taking effect.
   `--observation.fine_view_radius 0` turns the fine view off and `--observation.motion_channels false`
-  the motion channels (older checkpoints load that way). Resuming an older checkpoint with
-  motion channels on widens its first layer with zero weights for them, so it starts out
-  playing exactly as before.
+  the motion channels, and `--observation.previous_action false` the previous action (older
+  checkpoints load that way). Resuming an older checkpoint with new inputs widens its input
+  layers with zero weights for them, so it starts out playing exactly as before.
 - **Action**: `MultiDiscrete([9, 2])`: a heading offset of 0, ±π/16, ±π/8, ±π/4 or ±π/2 from
   the current heading, and boost on/off. The snake turns toward the target at its size-limited
   turn rate, the same as steering at the cursor in the real game. It decides 15 times a second
   (`--arena.substeps_per_decision 2`), fast enough to dodge a snake cutting across; checkpoints
   trained before December 2026 decide 7.5 times a second, and the bridge tells the userscript
-  which rate to keep.
+  which rate to keep. Each snake's actions take effect 0-2 decisions late, drawn per life
+  (`--arena.action_delay_max`), like the live game's ping plus the bridge; steering targets
+  are fixed when decided, as the bridge sends them.
 - **Reward** (tuned for a predator, `--reward.*`): growth pays `ln(new score / old score)`,
   so doubling is worth the same at any size and getting huge stops paying. A kill pays
   `1 + 0.5·ln(victim score/10)`: 1 for a fresh snake, 3.3 for a 1,000-score one. Death costs
@@ -125,6 +129,8 @@ uv run slither-watch     # scripted bots only (TAB cycles snakes; bots are colou
 
 # Play the real game: start the bridge, then load client/script.js in Tampermonkey/Violentmonkey
 uv run slither-bridge --checkpoint runs/first/checkpoints/latest.pt
+# On a GPU it compiles first (about a minute), then decides in a few ms; it prints its
+# decision times every 300 decisions. --device cpu --no-compile runs it on the CPU (~7 ms).
 ```
 
 Useful TensorBoard curves: `episode/final_score`, `episode/length`, `death_cause/*`
