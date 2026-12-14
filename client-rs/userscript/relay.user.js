@@ -1,0 +1,130 @@
+// ==UserScript==
+// @name         Slither Gym relay
+// @author       James Stratford
+// @description  Forwards the game's server messages to the Rust slither-client and steers by its replies
+// @match        http://slither.com/io
+// @match        http://slither.io/*
+// @run-at       document-end
+// @grant        unsafeWindow
+// @version      0.1.0
+// ==/UserScript==
+
+// The page keeps its own connection to the game server and runs the official client as usual;
+// this script only listens to that connection and passes each message on, unchanged, to the Rust
+// client (client-rs). Steering comes back as a heading and boost flag, applied through the same
+// mouse and acceleration inputs a player uses. Disable gym/client/script.js while this one runs:
+// both steer.
+//
+// Relay -> client  binary: each message the game server sent
+//                  text:   {"type": "socket_opened"} when the page opens a new game connection
+// Client -> relay  {"type": "steer", "angle": radians, "boost": bool} | {"type": "release"}
+
+const RELAY_URL = 'ws://127.0.0.1:10044';
+const RECONNECT_MS = 2000;
+const STEER_DISTANCE = 300;      // virtual mouse distance from the head, in screen pixels
+const MENU_PAUSE_MS = 1000;      // time on the menu before pressing Play again
+const JOIN_TIMEOUT_MS = 15000;   // after pressing Play, how long to wait for our snake before pressing again
+
+const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+
+let relay = null;
+let tappedSocket = null;
+let steering = null; // {angle, boost} while the Rust client is steering
+
+const relayOpen = () => relay && relay.readyState === WebSocket.OPEN;
+
+const connectRelay = () => {
+    relay = new WebSocket(RELAY_URL);
+    relay.binaryType = 'arraybuffer';
+    relay.addEventListener('open', () => {
+        console.log('[slither-relay] connected to the Rust client');
+        // Mid-game, the client missed this socket's opening; it resyncs from the next join.
+        if (tappedSocket) relay.send(JSON.stringify({ type: 'socket_opened' }));
+    });
+    relay.addEventListener('message', (event) => {
+        const command = JSON.parse(event.data);
+        if (command.type === 'steer') steering = { angle: command.angle, boost: command.boost };
+        if (command.type === 'release') steering = null;
+    });
+    relay.addEventListener('close', () => {
+        steering = null;
+        setTimeout(connectRelay, RECONNECT_MS);
+    });
+};
+
+const tapGameSocket = (socket) => {
+    if (!socket || socket === tappedSocket) return;
+    tappedSocket = socket;
+    if (relayOpen()) relay.send(JSON.stringify({ type: 'socket_opened' }));
+    socket.addEventListener('message', (event) => {
+        if (socket === tappedSocket && relayOpen()) relay.send(event.data);
+    });
+};
+
+// connect() is the page's function that opens a game socket (and stores it in window.ws).
+// Wrapping it lets us listen before the server's first message arrives.
+const wrapConnect = () => {
+    const originalConnect = pageWindow.connect;
+    pageWindow.connect = function (...args) {
+        const result = originalConnect.apply(this, args);
+        tapGameSocket(pageWindow.ws);
+        return result;
+    };
+};
+
+const steer = () => {
+    if (!steering) return;
+    pageWindow.xm = Math.cos(steering.angle) * STEER_DISTANCE;
+    pageWindow.ym = Math.sin(steering.angle) * STEER_DISTANCE;
+    pageWindow.setAcceleration(steering.boost ? 1 : 0);
+};
+
+// After a death the page fades back to the menu; press Play the way a person would once it is
+// back, but only while the Rust client is steering and only after a first game.
+let hasPlayed = false;
+let menuSince = null;
+let playPressedAt = null;
+
+const backAtMenu = () => pageWindow.dead_mtm === -1 && !pageWindow.want_play && !pageWindow.connecting;
+
+const pressPlayOnceBackAtMenu = () => {
+    const joining = playPressedAt !== null && Date.now() - playPressedAt < JOIN_TIMEOUT_MS;
+    if (!hasPlayed || !relayOpen() || joining || !backAtMenu()) {
+        menuSince = null;
+        return;
+    }
+    if (menuSince === null) menuSince = Date.now();
+    if (Date.now() - menuSince < MENU_PAUSE_MS) return;
+    menuSince = null;
+    pageWindow.play_btn.elem.onclick();
+    if (pageWindow.want_play) playPressedAt = Date.now();
+};
+
+const onRedraw = () => {
+    const me = pageWindow.slither;
+    if (!me || me.dead) {
+        pressPlayOnceBackAtMenu();
+        return;
+    }
+    hasPlayed = true;
+    playPressedAt = null;
+    steer();
+};
+
+const install = () => {
+    if (typeof pageWindow.redraw !== 'function' || typeof pageWindow.connect !== 'function') {
+        setTimeout(install, 500);
+        return;
+    }
+    wrapConnect();
+    tapGameSocket(pageWindow.ws);
+    const originalRedraw = pageWindow.redraw;
+    pageWindow.redraw = function (...args) {
+        onRedraw();
+        return originalRedraw.apply(this, args);
+    };
+    connectRelay();
+    console.log('[slither-relay] installed');
+};
+
+install();

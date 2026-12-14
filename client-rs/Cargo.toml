@@ -1,0 +1,21 @@
+[package]
+name = "slither-client"
+version = "0.1.0"
+edition = "2021"
+description = "Rust client for slither.io, fed by the browser relay userscript: decodes the game protocol, renders it, and drives the slither-gym policy bridge"
+license-file = "../LICENCE"
+publish = false
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+futures-util = "0.3"
+macroquad = { version = "0.4", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = "0.26"
+
+[profile.release]
+debug = 1
