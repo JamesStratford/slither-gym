@@ -1,77 +1,135 @@
 # Slither Gym
 
-Slither Gym is a reinforcement learning environment and model server for training and deploying AI agents in [slither.io](http://slither.io/). The project uses the Stable Baselines3 library for training models and WebSockets for real-time communication between the game client and the server.
+Reinforcement learning for slither-style arena games. A policy is trained by self-play in a
+GPU-batched simulator, then plays the real game through a browser userscript.
 
 ![Slither Gym](./slither-gym.png)
 
-## Project Structure
+## Why a simulator
 
-- `src/`: Contains the source code for the environment, model, and server.
-  - `__main__.py`: Main entry point for running a trained model on the server.
-  - `train.py`: Script for training the model using PPO.
-  - `renderer.py`: Renders the game environment.
-  - `slither_env.py`: Implements the Slither environment using Gymnasium.
-  - `websocket_server.py`: Handles WebSocket connections and model predictions.
-  - `utils.py`: Utility functions for the project.
+The first version trained directly against the live game: one snake, about 6 decisions per
+second, with network jitter in every transition. A few hours bought only tens of thousands
+of noisy samples. The simulator in `gym/slither_gym/sim.py` steps hundreds of arenas
+(16 snakes each) at once on the GPU. That gives orders of magnitude more data than the
+live game, and the rules are exact, so rewards and deaths are known rather than inferred.
 
-- `client/`: Contains the client-side code for interacting with the server.
+The simulator follows the movement and growth rules in the game's browser client. The
+speed, turn and body constants are sent by the server when you join, so they live in
+`GameConstants` (`--game.*` flags) with the current client's fallbacks as defaults:
+
+| Mechanic | Model | Source |
+| --- | --- | --- |
+| Speed | cruise `(nsp1 + nsp2·scale)/4` units per 8 ms frame, boost `nsp3/4` (defaults 4.25, 0.5, 12) | client |
+| Turning | `mamu`·`(0.13 + 0.87·((7 − scale)/6)²)`·`min(1, speed/spangdv)` rad per frame toward the wanted heading | client |
+| Steering | wanted heading quantised to 251 directions, as the client sends it | client |
+| Growth | `fmlts`/`fpsls` tables map score to segments (score 10 = 2 segments, flat past `mscps` = 411) | client |
+| Size | `scale = min(6, 1 + (segments − 2)/106)`, body width `29·scale` | client |
+| Body | a new point every `msl` = 42 units; each new point pulls older points toward their newer neighbour by `cst` = 0.43 (ramping in over the 4th–7th newest), so bodies tighten and cut corners, settling ~24 units apart | client |
+| View | widens as the snake grows, following the client camera zoom (`gsc`), up to ~1.7× | client |
+| Arena | circle centred on `(grd, grd)` with border `flux_grd`; randomised radius in training | client + approximation |
+| Collisions | head touching another body (radii × 0.85) or leaving the arena | approximation (server-side) |
+| Boost cost, food values, death food | boost needs score ≥ 20 and drains score as food behind the tail; a dead snake leaves half its score as food | approximation (server-side) |
+
+Rows marked server-side aren't in the client at all, so they're estimates until measured
+from recorded play. Arena size, spawn sizes and sticky actions are randomised so the
+policy doesn't overfit to one setting.
+
+When the userscript joins a game it reports the server's live constants. If they differ
+from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
+
+## Environment
+
+- **Observation**: egocentric 6×64×64 grid that rotates with the snake, so "ahead" is
+  always up. Channels: food, other bodies (thickness), other heads (boosting or not),
+  relative size of others, own body, outside the arena. Eight scalars add score, size,
+  boost availability, border distance and direction to the centre.
+- **Action**: `MultiDiscrete([9, 2])`: a heading offset of 0, ±π/16, ±π/8, ±π/4 or ±π/2 from
+  the current heading, and boost on/off. The snake turns toward the target at its size-limited
+  turn rate, the same as steering at the cursor in the real game.
+- **Reward**: `0.01 × Δscore` (boosting costs score) `+ 0.5` per kill, minus
+  `1 + 0.5·ln(score/10)` on death, so losing a big snake hurts more.
+- **Opponents**: each arena mixes learners (current policy), opponents (frozen past
+  policies from a snapshot pool) and scripted bots. Each bot gets a random personality when
+  it spawns: a strategy plus randomised caution and boldness. Strategies
+  (`--arena.bot_strategy_weights`):
+  - **forager**: eats the best food nearby
+  - **cautious**: looks further ahead, keeps away from bigger heads, never boosts
+  - **scavenger**: races for high-value food such as death remains
+  - **hunter**: cuts in front of similar-sized or smaller snakes, boosting in
+  - **encircler**: a big snake that circles a much smaller one
+  - **wanderer**: random drift with occasional boosts
+
+  All of them dodge bodies and predicted head positions ahead of them, and turn back
+  from the border.
+
+## Training
+
+PPO written for this setup (`train.py`): rollouts, GAE and updates stay on the GPU,
+observations are stored as uint8, the network is an IMPALA-style ResNet run in bf16, and
+the simulator and encoder are fused with `torch.compile`.
 
 ## Setup
 
-### Prerequisites
+Requires [uv](https://docs.astral.sh/uv/) and an NVIDIA GPU. `pyproject.toml` pulls the
+CUDA 12.8 PyTorch build that RTX 50-series cards need. uv uses its own managed Python,
+because Triton (behind `torch.compile`) needs its C headers.
 
-- Python 3.12 or higher
-- Poetry for dependency management
-- Tampermonkey or Violentmonkey browser extension to inject the client script
-
-### Installation
-
-1. Clone the repository:
-
-   ```bash
-   git clone https://github.com/james-stratford/slither-gym.git
-   cd slither-gym/gym
-   ```
-
-2. Install dependencies using Poetry:
-
-   ```bash
-   poetry install
-   ```
-
-3. Activate the virtual environment:
-
-   ```bash
-   poetry shell
-   ```
+```bash
+cd gym
+uv sync
+uv run pytest            # CPU-only test suite
+uv run slither-bench     # simulator throughput on your GPU
+```
 
 ## Usage
 
-### Training the Model
-
-To train the model, run the following command:
-
 ```bash
-python src/train.py
+# Train. Every config field can be overridden as --section.field
+uv run slither-train --run-name first
+uv run slither-train --run-name big --arena.num_worlds 256 --ppo.learning_rate 2e-4
+uv run slither-train --resume runs/first/checkpoints/latest.pt
+
+# Monitor
+uv run tensorboard --logdir runs
+
+# Watch a checkpoint play in the simulator, with the agent's observation channels
+uv run slither-watch --checkpoint runs/first/checkpoints/latest.pt
+uv run slither-watch     # scripted bots only (TAB cycles snakes; bots are coloured by strategy)
+
+# Play the real game: start the bridge, then load client/script.js in Tampermonkey/Violentmonkey
+uv run slither-bridge --checkpoint runs/first/checkpoints/latest.pt
 ```
 
-This will train the model using the PPO algorithm and save it as `output/slither_model.zip`.
+Useful TensorBoard curves: `episode/final_score`, `episode/length`, `death_cause/*`
+(who kills the learner: border, bots, past selves or current selves) and
+`loss/explained_variance`.
 
-The current model used is a Vision Transformer (ViT) for feature extraction and the 'CnnPolicy' policy.
+### Memory
 
-### Client Interaction
+Default settings (128 worlds, 64-step rollouts, minibatch 4096) should need roughly 7 GB of VRAM (an estimate; not yet measured on an idle GPU).
+If the GPU is shared, for example with a game running, lower `--arena.num_worlds` and
+`--ppo.minibatch_size`. On Windows, overflowing VRAM spills silently into system memory
+and runs about 100× slower.
 
-The client can connect to the server using WebSockets to send game state updates and receive actions.
+## Layout
 
-## Contributing
-
-Contributions are welcome! Please fork the repository and submit a pull request for any improvements or bug fixes.
+```
+gym/
+  slither_gym/
+    mechanics.py    movement / growth formulas
+    sim.py          batched arena simulator
+    observation.py  egocentric grid encoder (shared by simulator and bridge)
+    bots.py         scripted opponents
+    env.py          self-play roles, action mapping, rewards
+    network.py      IMPALA-CNN actor-critic
+    train.py        PPO trainer
+    watch.py        pygame viewer
+    bridge.py       websocket server for the real game
+    bench.py        throughput benchmark
+  client/script.js  userscript that streams game state to the bridge
+  tests/
+```
 
 ## License
 
-This project is licensed under the MIT License. See the [LICENSE](LICENSE) file for details.
-
-## Acknowledgments
-
-- [Stable Baselines3](https://github.com/DLR-RM/stable-baselines3) for the reinforcement learning framework.
-- [Gymnasium](https://gymnasium.farama.org/) for the environment interface.
+MIT. See [LICENCE](LICENCE).

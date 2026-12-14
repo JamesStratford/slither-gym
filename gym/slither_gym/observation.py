@@ -1,0 +1,191 @@
+"""Egocentric grid observations: the observer's heading always points to the top of the grid.
+
+Channels:
+    0 food          log-scaled food value per cell
+    1 other bodies  body radius of other snakes (thickness), max over overlaps
+    2 other heads   0.5, or 1.0 while that snake boosts
+    3 relative size sigmoid(log(other score / own score)) on other snakes' bodies
+    4 own body
+    5 outside arena
+"""
+
+import math
+
+import torch
+
+from slither_gym import mechanics
+from slither_gym.config import ObservationConfig
+from slither_gym.sim import Snapshot
+
+FOOD, OTHER_BODY, OTHER_HEAD, RELATIVE_SIZE, OWN_BODY, OUTSIDE = range(6)
+NUM_CHANNELS = 6
+NUM_SCALARS = 8
+
+_FOOD_SATURATION = math.log1p(10.0)
+_SCORE_NORMALIZER = math.log(10_000.0)
+_SPARE_CELLS = 4096
+
+
+class ObservationEncoder:
+    def __init__(self, config: ObservationConfig, boost_min_score: float, compile: bool = False):
+        self.config = config
+        self.boost_min_score = boost_min_score
+        self._encode = torch.compile(self._encode_eager) if compile else self._encode_eager
+
+    def encode(self, snapshot: Snapshot, observers: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Encode observations for snake slots `observers` (So,) in every world.
+
+        Returns grid (B, So, C, G, G) uint8 and scalars (B, So, NUM_SCALARS) float32.
+        """
+        return self._encode(snapshot, observers)
+
+    def _encode_eager(self, snapshot: Snapshot, observers: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        pose = _ObserverPose.from_snapshot(snapshot, observers, self.config)
+        canvas = self._empty_canvas(pose)
+        self._draw_food(canvas, snapshot, pose)
+        self._draw_snakes(canvas, snapshot, pose, observers)
+        grid = self._grid_view(canvas)
+        grid[:, :, OUTSIDE] = self._outside_arena(snapshot, pose)
+        grid_uint8 = (grid.clamp(0, 1) * 255).round().to(torch.uint8)
+        return grid_uint8, self._scalars(snapshot, pose, observers)
+
+    def _empty_canvas(self, pose: "_ObserverPose") -> torch.Tensor:
+        """Flat (B, So, C*G*G + spare) buffer: the grid followed by spare cells that absorb
+        writes from points outside the view, spread out so atomics don't pile onto one cell."""
+        worlds, observers = pose.heading.shape
+        cells = NUM_CHANNELS * self.config.grid_size**2 + _SPARE_CELLS
+        return torch.zeros(worlds, observers, cells, device=pose.heading.device)
+
+    def _grid_view(self, canvas: torch.Tensor) -> torch.Tensor:
+        size = self.config.grid_size
+        worlds, observers = canvas.shape[:2]
+        return canvas[..., : NUM_CHANNELS * size**2].view(worlds, observers, NUM_CHANNELS, size, size)
+
+    def _cell_index(self, points: torch.Tensor, pose: "_ObserverPose") -> tuple[torch.Tensor, torch.Tensor]:
+        """Map world points (B, P, 2) to flat cell indices (B, So, P) and an in-view mask."""
+        relative = points[:, None, :, :] - pose.head_xy[:, :, None, :]
+        forward = relative[..., 0] * pose.cos[..., None] + relative[..., 1] * pose.sin[..., None]
+        lateral = -relative[..., 0] * pose.sin[..., None] + relative[..., 1] * pose.cos[..., None]
+        view, cell_size = pose.view_radius[..., None], pose.cell_size[..., None]
+        row = torch.floor((view - forward) / cell_size).long()
+        col = torch.floor((view + lateral) / cell_size).long()
+        size = self.config.grid_size
+        in_view = (row >= 0) & (row < size) & (col >= 0) & (col < size)
+        return row.clamp(0, size - 1) * size + col.clamp(0, size - 1), in_view
+
+    def _scatter(self, canvas, channel, cell, value, in_view, reduce: str) -> None:
+        """Write values into the canvas at flat cell indices (B, So, P) of `channel`, in place."""
+        grid_cells = NUM_CHANNELS * self.config.grid_size**2
+        point = torch.arange(cell.shape[-1], device=cell.device)
+        spare = grid_cells + torch.remainder(point, _SPARE_CELLS)
+        index = torch.where(in_view, cell + channel * self.config.grid_size**2, spare)
+        if reduce == "sum":
+            canvas.scatter_add_(2, index, value)
+        else:
+            canvas.scatter_reduce_(2, index, value, reduce="amax")
+
+    def _draw_food(self, canvas, snapshot: Snapshot, pose) -> None:
+        cell, in_view = self._cell_index(snapshot.food_xy, pose)
+        in_view &= snapshot.food_alive[:, None, :]
+        value = snapshot.food_value[:, None, :].expand_as(in_view).contiguous()
+        self._scatter(canvas, FOOD, cell, value, in_view, reduce="sum")
+        food = self._grid_view(canvas)[:, :, FOOD]
+        food.copy_(torch.log1p(food) / _FOOD_SATURATION)
+
+    def _draw_snakes(self, canvas, snapshot: Snapshot, pose, observers: torch.Tensor) -> None:
+        points, valid, owner = _drawn_body_points(snapshot, self.config.body_interpolation)
+        cell, in_view = self._cell_index(points, pose)
+        in_view &= valid[:, None, :]
+        own = owner[None, None, :] == observers[None, :, None]
+        others = in_view & ~own
+
+        radius = snapshot.radius[:, owner] / (mechanics.BODY_RADIUS_PER_SCALE * mechanics.MAX_SCALE)
+        radius = radius[:, None, :].expand_as(cell).contiguous()
+        self._scatter(canvas, OTHER_BODY, cell, radius, others, reduce="amax")
+        # Occupancy only: a sum clamps to the same 1.0 and avoids slow max atomics.
+        self._scatter(canvas, OWN_BODY, cell, torch.ones_like(radius), in_view & own, reduce="sum")
+
+        log_score = torch.log(snapshot.score.clamp_min(1.0))
+        size_ratio = torch.sigmoid(log_score[:, owner][:, None, :] - pose.log_score[..., None])
+        self._scatter(canvas, RELATIVE_SIZE, cell, size_ratio.contiguous(), others, reduce="amax")
+
+        head_cell, head_in_view = self._cell_index(snapshot.head_xy, pose)
+        is_other = observers[None, :, None] != torch.arange(snapshot.head_xy.shape[1], device=observers.device)
+        head_visible = head_in_view & snapshot.alive[:, None, :] & is_other
+        head_value = (0.5 + 0.5 * snapshot.boosting.float())[:, None, :].expand_as(head_cell).contiguous()
+        self._scatter(canvas, OTHER_HEAD, head_cell, head_value, head_visible, reduce="amax")
+
+    def _outside_arena(self, snapshot: Snapshot, pose) -> torch.Tensor:
+        size = self.config.grid_size
+        centers = (torch.arange(size, device=pose.heading.device) + 0.5) * pose.cell_size[..., None]
+        view = pose.view_radius[..., None]
+        forward = (view - centers)[..., :, None]  # rows
+        lateral = (centers - view)[..., None, :]  # cols
+        cos, sin = pose.cos[..., None, None], pose.sin[..., None, None]
+        world_x = pose.head_xy[..., 0, None, None] + forward * cos - lateral * sin
+        world_y = pose.head_xy[..., 1, None, None] + forward * sin + lateral * cos
+        distance = torch.sqrt(world_x**2 + world_y**2)
+        return (distance > snapshot.arena_radius[:, None, None, None]).float()
+
+    def _scalars(self, snapshot: Snapshot, pose, observers: torch.Tensor) -> torch.Tensor:
+        score = snapshot.score[:, observers]
+        scale = snapshot.scale[:, observers]
+        distance_from_center = pose.head_xy.norm(dim=-1)
+        border_distance = (snapshot.arena_radius[:, None] - distance_from_center) / self.config.view_radius
+        angle_to_center = torch.atan2(-pose.head_xy[..., 1], -pose.head_xy[..., 0]) - pose.heading
+        return torch.stack(
+            (
+                torch.log(score.clamp_min(1.0)) / _SCORE_NORMALIZER,
+                scale / mechanics.MAX_SCALE,
+                (score >= self.boost_min_score).float(),
+                snapshot.boosting[:, observers].float(),
+                border_distance.clamp(0.0, 2.0) / 2.0,
+                torch.sin(angle_to_center),
+                torch.cos(angle_to_center),
+                mechanics.size_turn_factor(scale),
+            ),
+            dim=-1,
+        )
+
+
+class _ObserverPose:
+    def __init__(self, head_xy, heading, log_score, view_radius, grid_size: int):
+        self.head_xy = head_xy  # (B, So, 2)
+        self.heading = heading  # (B, So)
+        self.cos = torch.cos(heading)
+        self.sin = torch.sin(heading)
+        self.log_score = log_score
+        self.view_radius = view_radius  # (B, So)
+        self.cell_size = 2.0 * view_radius / grid_size
+
+    @classmethod
+    def from_snapshot(cls, snapshot: Snapshot, observers: torch.Tensor, config: ObservationConfig) -> "_ObserverPose":
+        log_score = torch.log(snapshot.score[:, observers].clamp_min(1.0))
+        scale = snapshot.scale[:, observers]
+        view_radius = torch.full_like(scale, config.view_radius)
+        if config.zoom_with_size:
+            view_radius = view_radius * mechanics.SMALLEST_ZOOM / mechanics.camera_zoom(_segments_from_scale(scale))
+        return cls(snapshot.head_xy[:, observers], snapshot.heading[:, observers], log_score,
+                   view_radius, config.grid_size)
+
+
+def _segments_from_scale(scale: torch.Tensor) -> torch.Tensor:
+    """Inverse of mechanics.body_scale (exact below the scale cap, which is past 411 segments)."""
+    return (scale - 1.0) * 106.0 + 2.0
+
+
+def _drawn_body_points(snapshot: Snapshot, interpolation: int):
+    """Head + body points with `interpolation - 1` extra points per gap. Returns (B, P, 2), (B, P), (P,)."""
+    worlds, snakes, segments, _ = snapshot.body_xy.shape
+    chain = torch.cat((snapshot.head_xy[:, :, None], snapshot.body_xy), dim=2)  # (B, S, L+1, 2)
+    chain_valid = torch.cat((snapshot.alive[:, :, None], snapshot.body_valid), dim=2)
+    pieces, piece_valid = [chain], [chain_valid]
+    for step in range(1, interpolation):
+        t = step / interpolation
+        pieces.append(chain[:, :, :-1] + (chain[:, :, 1:] - chain[:, :, :-1]) * t)
+        piece_valid.append(chain_valid[:, :, :-1] & chain_valid[:, :, 1:])
+    points = torch.cat(pieces, dim=2)
+    valid = torch.cat(piece_valid, dim=2)
+    per_snake = points.shape[2]
+    owner = torch.arange(snakes, device=points.device).repeat_interleave(per_snake)
+    return points.reshape(worlds, snakes * per_snake, 2), valid.reshape(worlds, -1), owner

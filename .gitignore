@@ -1,1 +1,7 @@
 *.pyc
+__pycache__/
+.venv/
+runs/
+*.pt
+.ignore
+*.log

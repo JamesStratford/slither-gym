@@ -1,0 +1,125 @@
+"""Configuration dataclasses for the arena simulator, rewards and PPO."""
+
+from dataclasses import dataclass, field
+
+
+@dataclass
+class GameConstants:
+    """Movement constants the game server sends when you join (init packet).
+
+    Defaults are the fallbacks in the current browser client. The live server may send
+    different values: the userscript reports them on connect and the bridge prints them,
+    so they can be copied here (e.g. --game.base_speed 5.39).
+    """
+
+    base_speed: float = 4.25  # nsp1: cruise speed = base + per_scale * scale (client units / 4 per frame)
+    speed_per_scale: float = 0.5  # nsp2
+    boost_speed: float = 12.0  # nsp3
+    turn_per_frame: float = 0.033  # mamu: rad per 8 ms frame before size/speed factors
+    turn_speed_divisor: float = 4.8  # spangdv: snakes slower than this turn proportionally slower
+    body_tightening: float = 0.43  # cst: pull of each body point toward its newer neighbour per new point
+    segment_spacing: float = 42.0  # msl: distance between consecutive new body points
+    growth_table_segments: int = 411  # mscps: segment count where growth tables flatten out
+    steering_resolution: int = 251  # the client sends the wanted heading as one of this many directions
+
+
+@dataclass
+class ArenaConfig:
+    num_worlds: int = 128
+    snakes_per_world: int = 16
+    learner_snakes_per_world: int = 8
+    opponent_snakes_per_world: int = 3
+    # Remaining slots are scripted bots, each given a random strategy when it spawns.
+    # Weights for forager, cautious, scavenger, hunter, encircler, wanderer (see bots.py).
+    bot_strategy_weights: tuple[float, float, float, float, float, float] = (0.25, 0.15, 0.15, 0.2, 0.1, 0.15)
+
+    # Body ring buffer length. Real snakes cap out at growth_table_segments (411); a lower cap
+    # saves compute and only matters for very long snakes.
+    max_segments: int = 300
+
+    arena_radius_range: tuple[float, float] = (2500.0, 4500.0)
+
+    physics_dt: float = 1.0 / 30.0
+    substeps_per_decision: int = 4  # 7.5 decisions/s, close to the real-game bridge's ~6/s.
+
+    natural_food_slots: int = 1200
+    dynamic_food_slots: int = 2048
+    # Food values are server-side and not yet measured; the client only sees a food radius.
+    natural_food_value_range: tuple[float, float] = (1.0, 3.0)
+    natural_food_respawn_prob: float = 0.02  # per empty slot per decision
+    dynamic_food_lifetime_s: float = 40.0
+    eat_radius_margin: float = 22.0
+
+    start_score: float = 10.0
+    big_spawn_prob: float = 0.3
+    big_spawn_score_range: tuple[float, float] = (50.0, 3000.0)
+
+    boost_min_score: float = 20.0
+    boost_cost_per_second: float = 4.0
+    boost_cost_per_second_per_score: float = 0.004
+    boost_drop_unit: float = 1.5
+    death_food_fraction: float = 0.5
+    collision_tolerance: float = 0.85
+
+    # Probability an agent's previous action is repeated instead of the new one: emulates the
+    # real game's network latency so the policy doesn't rely on frame-perfect control.
+    sticky_action_prob: float = 0.1
+
+    @property
+    def bot_snakes_per_world(self) -> int:
+        return self.snakes_per_world - self.learner_snakes_per_world - self.opponent_snakes_per_world
+
+
+@dataclass
+class ObservationConfig:
+    grid_size: int = 64
+    view_radius: float = 1000.0  # at the smallest size
+    # Widen the view as the snake grows, like the game client's camera zoom (up to ~1.7x).
+    zoom_with_size: bool = True
+    # Points drawn per body gap. Tightened bodies settle ~24 units apart, under the smallest
+    # cell (31 units at grid 64 / radius 1000), so 1 already draws them contiguous.
+    body_interpolation: int = 1
+
+
+@dataclass
+class RewardConfig:
+    growth_per_score: float = 0.01
+    death_base: float = 1.0
+    death_per_log_score: float = 0.5
+    kill_bonus: float = 0.5
+    alive_bonus: float = 0.0
+
+
+@dataclass
+class PPOConfig:
+    total_steps: int = 2_000_000_000
+    rollout_length: int = 64
+    # 2 rather than 3: the simulator makes fresh samples cheap, so reusing each batch less
+    # trains faster per wall-clock hour.
+    epochs: int = 2
+    minibatch_size: int = 4096
+    learning_rate: float = 3e-4
+    anneal_lr: bool = True
+    gamma: float = 0.995
+    gae_lambda: float = 0.95
+    clip_coef: float = 0.2
+    value_clip_coef: float = 0.2
+    entropy_coef: float = 0.01
+    value_coef: float = 0.5
+    max_grad_norm: float = 0.5
+    normalize_rewards: bool = True
+
+    snapshot_interval: int = 25  # updates between adding the learner to the opponent pool
+    opponent_refresh_interval: int = 10
+    opponent_pool_size: int = 20
+    checkpoint_interval: int = 100
+    seed: int = 1
+
+
+@dataclass
+class TrainConfig:
+    game: GameConstants = field(default_factory=GameConstants)
+    arena: ArenaConfig = field(default_factory=ArenaConfig)
+    observation: ObservationConfig = field(default_factory=ObservationConfig)
+    reward: RewardConfig = field(default_factory=RewardConfig)
+    ppo: PPOConfig = field(default_factory=PPOConfig)
