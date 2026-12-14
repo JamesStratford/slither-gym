@@ -1,0 +1,80 @@
+# slither-client
+
+A Rust client for slither.io that decodes the game's binary protocol, keeps its own model of
+the world, and either draws it in a window or runs headless. It steers by mouse or by the
+slither-gym policy bridge (`uv run slither-bridge`).
+
+The browser stays in the loop. It holds the connection to the game server and runs the official
+client, including the checks the server sends it. `userscript/relay.user.js` only listens to that
+connection: it forwards every server message, unchanged, to this client and applies the steering
+this client sends back through the game's normal mouse and boost inputs. This client never talks
+to the game servers itself.
+
+```
+game server ──ws──▶ browser (official client + relay.user.js) ──ws :10044──▶ slither-client
+                          ▲                                                      │
+                          └──────────── {"type":"steer", angle, boost} ◀─────────┤
+                                                                                 │ (optional)
+                                              slither-bridge (policy) ◀──ws :10043┘
+```
+
+## Running it
+
+1. Install `userscript/relay.user.js` in Tampermonkey or Violentmonkey, and **disable
+   `gym/client/script.js`**: both scripts steer.
+2. Start the client:
+
+   ```sh
+   cargo run --release                       # window, steer with the mouse
+   cargo run --release -- --policy ws://127.0.0.1:10043             # window, policy steers
+   cargo run --release -- --headless --policy ws://127.0.0.1:10043  # no window, policy steers
+   cargo run --release -- --headless          # no window, only watch (status lines)
+   ```
+
+   For the policy, start the bridge first: `uv run slither-bridge --checkpoint runs/<run>/checkpoints/latest.pt`.
+3. Open slither.io and press Play. The relay forwards the game from the moment the page connects,
+   and after a death it presses Play again (once you have played a first game).
+
+On Windows, `scripts\` wraps these commands (any extra arguments are passed on):
+
+| Script | Runs |
+| --- | --- |
+| `play.cmd [checkpoint] [bridge args]` | the bridge in its own console, then the window it steers |
+| `bridge.cmd [checkpoint] [bridge args]` | the bridge alone (`uv run --no-sync slither-bridge`); without a checkpoint, the most recently modified run's `checkpoints\latest.pt` |
+| `window-policy.cmd` | the window, policy steering |
+| `window.cmd` | the window, mouse steering |
+| `headless.cmd` | no window, policy steering |
+
+For example `scripts\play.cmd ..\gym\runs\predator-5\checkpoints\latest.pt --device cpu`. The bridge
+scripts look for `gym\` next to `client-rs\`; set `SLITHER_GYM` to point them at another checkout's
+`gym` folder (a worktree has no `runs\`, which is not in git).
+
+Window controls: the mouse steers (left button or space boosts), `P` hands the snake back to the
+browser's own mouse and takes it again, the mouse wheel zooms, `Esc` quits.
+
+Options: `--relay <addr>` changes where the userscript connects (default `127.0.0.1:10044`; change
+`RELAY_URL` in the userscript to match), and `--status-interval <seconds>` sets how often headless
+mode prints a status line.
+
+## How it fits together
+
+| Module | Role |
+| --- | --- |
+| `protocol` | Splits bundled server messages and decodes each packet (protocol 14 and later). |
+| `world` | Applies packets: snakes and their bodies, food, leaderboard; head extrapolation between steps; scores. |
+| `relay` | WebSocket server for the userscript: binary game messages in, steering out. |
+| `policy` | Speaks `bridge.py`'s JSON protocol: `constants` once per join, `state` every `decision_ms`, `action` back. The payload matches what `gym/client/script.js` sent. |
+| `render` | macroquad (OpenGL) drawing with plain shapes: grid, arena border, food, snakes, HUD, leaderboard, minimap. |
+
+## Notes
+
+- Only the server-to-client direction is decoded. Steering goes back through the page, so this
+  client has no packet encoder.
+- If the client connects while a game is already running, it waits for the next join: the
+  server's constants arrive only when a game starts.
+- The world model follows the server's body-point stream and body tightening, as the official
+  client does, but leaves out the official client's purely visual smoothing.
+
+```sh
+cargo test     # decoder, world model, relay round trip, bridge payload
+```
