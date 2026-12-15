@@ -92,6 +92,9 @@ class ObservationConfig:
     # Append the policy's previous action (turn one-hot, boost) to the scalars, so it knows what
     # it has already committed to while that action is still taking effect.
     previous_action: bool = True
+    # Append how enclosed the snake is (see enclosure.py): blocked share, the widest gap's
+    # direction and width, and how tightly it holds its best-trapped victim and how many.
+    enclosure: bool = True
 
 
 @dataclass
@@ -102,6 +105,8 @@ class NetworkConfig:
     # Residual blocks after each of the three downsampling stages: depth where the network
     # reads the scene, which is where nearly all of its compute goes.
     blocks_per_stage: int = 3
+    # Train an extra output to predict where other snakes' heads will be (see prediction.py).
+    opponent_prediction: bool = True
 
 
 @dataclass
@@ -117,6 +122,14 @@ class RewardConfig:
     Eating a dead snake's food pays `corpse_food_per_score` per unit on top of growth, so a
     predator goes back to eat its kill: a 2,000-score victim leaves 1,000 of food, worth 2
     against the kill's 3.6. Boost trails don't count, so it can't be farmed.
+
+    Encirclement (see enclosure.py) is shaped from 80% of a snake's circle blocked (0) to fully
+    closed (1). A trapped snake loses `entrapped_penalty` times that level; each snake forming
+    the trap gains `entrapping_reward` times it, weighted by its share of the wall and by the
+    victim's size (1 + 0.5 ln(score / start)), and by 1 + `entrapping_extra_victim` for each
+    victim beyond the first. Both are paid as potential differences: as the trap tightens,
+    and back as it loosens or the victim breaks out. The total never favours trapping over
+    killing (the kill bonus is the payoff); it only teaches the timing early.
     """
 
     growth_per_score: float = 0.0
@@ -126,6 +139,9 @@ class RewardConfig:
     kill_bonus: float = 1.0
     kill_bonus_per_log_victim_score: float = 0.5
     corpse_food_per_score: float = 0.002
+    entrapped_penalty: float = 0.5
+    entrapping_reward: float = 0.5
+    entrapping_extra_victim: float = 0.5
     alive_bonus: float = 0.0
 
 
@@ -148,6 +164,9 @@ class PPOConfig:
     value_coef: float = 0.5
     max_grad_norm: float = 0.5
     normalize_rewards: bool = True
+    # Opponent prediction: weight of its loss, and how many decisions ahead it predicts (1 s).
+    prediction_coef: float = 0.5
+    prediction_horizon: int = 15
 
     # Opponent league: frozen past policies play the opponent slots. The recent pool follows the
     # learner closely; the archive keeps one snapshot per `archive_interval` updates for the

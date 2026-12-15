@@ -52,7 +52,8 @@ class ActorCritic(nn.Module):
     """
 
     def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512,
-                 memory_size: int = 0, scalar_size: int = NUM_SCALARS, blocks_per_stage: int = 2):
+                 memory_size: int = 0, scalar_size: int = NUM_SCALARS, blocks_per_stage: int = 2,
+                 prediction_cells: int = 0):
         super().__init__()
         self.grid_size = grid_size
         self.memory_size = memory_size
@@ -76,6 +77,8 @@ class ActorCritic(nn.Module):
             self.memory_out = nn.Linear(memory_size, hidden_size)
             nn.init.zeros_(self.memory_out.weight)
             nn.init.zeros_(self.memory_out.bias)
+        # Auxiliary output, trained but never acted on: where other snakes' heads will be.
+        self.prediction_head = nn.Linear(hidden_size, prediction_cells) if prediction_cells else None
 
     def _init_heads(self) -> None:
         for head, gain in ((self.turn_head, 0.01), (self.boost_head, 0.01), (self.value_head, 1.0)):
@@ -111,11 +114,12 @@ class ActorCritic(nn.Module):
 
     def evaluate(self, grid: torch.Tensor, scalars: torch.Tensor, actions: torch.Tensor,
                  starts: torch.Tensor, memory: Memory | None):
-        """Log-prob, entropy and value for a rollout segment of T decisions by N snakes.
+        """Log-prob, entropy, value and opponent prediction for a rollout segment of T decisions by N snakes.
 
         grid (T, N, C, G, G), scalars (T, N, D), actions (T, N, 2); `starts` (T, N) marks the
         first decision of a new life, where memory resets; `memory` is what each snake held
-        before the segment. Outputs are (T, N).
+        before the segment. Outputs are (T, N), and (T, N, cells) logits for the prediction
+        (None without a prediction head).
         """
         steps, snakes = actions.shape[:2]
         features = self._features(grid.flatten(0, 1), scalars.flatten(0, 1))
@@ -126,7 +130,10 @@ class ActorCritic(nn.Module):
         flat_actions = actions.flatten(0, 1)
         log_prob = turn_dist.log_prob(flat_actions[:, 0]) + boost_dist.log_prob(flat_actions[:, 1])
         entropy = turn_dist.entropy() + boost_dist.entropy()
-        return log_prob.view(steps, snakes), entropy.view(steps, snakes), value.view(steps, snakes)
+        predicted = None
+        if self.prediction_head is not None:
+            predicted = self.prediction_head(features).float().view(steps, snakes, -1)
+        return log_prob.view(steps, snakes), entropy.view(steps, snakes), value.view(steps, snakes), predicted
 
     def _features(self, grid: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
         # channels_last to match the weights: avoids layout conversions and cuts activation memory.

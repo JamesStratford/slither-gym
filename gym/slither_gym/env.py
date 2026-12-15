@@ -15,9 +15,9 @@ from dataclasses import dataclass
 
 import torch
 
-from slither_gym import bots
+from slither_gym import bots, enclosure
 from slither_gym.config import ObservationConfig, TrainConfig
-from slither_gym.observation import NUM_SCALARS, ObservationEncoder
+from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS, ObservationEncoder
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
 TURN_OFFSETS = (-math.pi / 2, -math.pi / 4, -math.pi / 8, -math.pi / 16, 0.0,
@@ -30,8 +30,15 @@ STRAIGHT_ACTION = TURN_OFFSETS.index(0.0)
 PREVIOUS_ACTION_SIZE = NUM_TURNS + 1  # turn one-hot, boost
 
 
+def scalar_layout(config: ObservationConfig) -> list[tuple[str, int]]:
+    """(group, index) for each scalar input, in order: base, enclosure, previous action."""
+    groups = [("base", NUM_SCALARS), ("enclosure", ENCLOSURE_SCALARS if config.enclosure else 0),
+              ("previous action", PREVIOUS_ACTION_SIZE if config.previous_action else 0)]
+    return [(group, index) for group, size in groups for index in range(size)]
+
+
 def scalar_count(config: ObservationConfig) -> int:
-    return NUM_SCALARS + (PREVIOUS_ACTION_SIZE if config.previous_action else 0)
+    return len(scalar_layout(config))
 
 
 def previous_action_features(actions: torch.Tensor) -> torch.Tensor:
@@ -90,6 +97,7 @@ class SelfPlayArena:
             raise ValueError("learner + opponent snakes exceed snakes_per_world")
         self.config = arena_config
         self.reward_config = config.reward
+        self.discount = config.ppo.gamma
         self.device = torch.device(device)
         self.arena = Arena(arena_config, config.game, self.device, compile=compile)
         self.encoder = ObservationEncoder(config.observation, arena_config.boost_min_score, compile=compile)
@@ -117,6 +125,12 @@ class SelfPlayArena:
         self.pending_target = torch.zeros(*shape, arena_config.action_delay_max + 1, device=self.device)
         self.pending_boost = torch.zeros_like(self.pending_target, dtype=torch.bool)
         self.action_delay = torch.zeros(shape, dtype=torch.long, device=self.device)
+        self.enclosure_potential = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world,
+                                               device=self.device)
+        self.shapes_enclosure = bool(config.reward.entrapped_penalty or config.reward.entrapping_reward)
+        self.trap_tally = torch.zeros(3, device=self.device)  # learner-decisions: all, trapped, trapping
+        self.life = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, dtype=torch.long,
+                                device=self.device)  # counts each slot's lives
         self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
         self.life_kills = torch.zeros_like(self.life_steps)
         self.life_prey_score = torch.zeros_like(self.life_steps)  # total score of the snakes killed
@@ -134,6 +148,7 @@ class SelfPlayArena:
         self.life_prey_score.zero_()
         self.life_corpse_eaten.zero_()
         self.spawn_score.copy_(self.arena.score)
+        self.enclosure_potential.zero_()
         self._start_policy_lives(torch.ones_like(self.chosen_actions[..., 0], dtype=torch.bool))
         return self.observe()
 
@@ -177,7 +192,37 @@ class SelfPlayArena:
         stats = self._finished_learner_lives(events)
 
         self._start_new_lives(events.died)
+        if self.shapes_enclosure:
+            reward = reward + self._enclosure_shaping(events.died)
         return StepOutcome(reward, events, stats)
+
+    def _enclosure_shaping(self, died: torch.Tensor) -> torch.Tensor:
+        """Potential-based reward for encirclement: gamma * potential(now) - potential(before).
+
+        Measured after respawning, so a new life's potential starts from where it spawned; a
+        snake that died this decision ends its life at potential 0.
+        """
+        potential, trapped, trapping = self._enclosure_potential(enclosure.measure(self.arena.snapshot()))
+        shaping = self.discount * potential.masked_fill(died, 0.0) - self.enclosure_potential
+        self.enclosure_potential = potential
+        learners = slice(0, self.num_learners)
+        self.trap_tally += torch.stack((
+            torch.tensor(float(trapped[:, learners].numel()), device=self.device),
+            trapped[:, learners].float().sum(), trapping[:, learners].float().sum(),
+        ))
+        return shaping
+
+    def _enclosure_potential(self, measured: "enclosure.Enclosure"):
+        """(B, S) potentials, and which snakes are trapped and which are trapping someone."""
+        config = self.reward_config
+        level = measured.trap_level  # (B, V)
+        victim_size = 1.0 + 0.5 * self._log_size(self.arena.score)
+        held = measured.shares * level[..., None]  # (B, V, J): J's part in trapping V
+        holding = (held * victim_size[..., None]).sum(1)  # (B, J): size-weighted hold on all victims
+        victims = ((held > 0) & (measured.shares >= enclosure.VICTIM_SHARE)).sum(1)
+        bonus = 1.0 + config.entrapping_extra_victim * (victims - 1).clamp_min(0)
+        potential = config.entrapping_reward * holding * bonus - config.entrapped_penalty * level
+        return potential, level > 0, victims > 0
 
     def _apply_sticky_actions(self, actions: torch.Tensor) -> torch.Tensor:
         sticky = torch.rand(actions.shape[:2], device=self.device)
@@ -277,6 +322,7 @@ class SelfPlayArena:
 
     def _start_new_lives(self, died: torch.Tensor) -> None:
         self.arena.respawn(died)
+        self.life += died.long()
         self.life_steps.masked_fill_(died, 0)
         self.life_kills.masked_fill_(died, 0)
         self.life_prey_score.masked_fill_(died, 0)

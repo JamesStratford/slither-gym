@@ -5,7 +5,7 @@ import torch
 
 from slither_gym.config import ObservationConfig
 from slither_gym.observation import (
-    FOOD, HEADING_ACROSS, HEADING_ALONG, NUM_SCALARS, OTHER_BODY, OTHER_HEAD, OUTSIDE, OWN_BODY,
+    ENCLOSURE_SCALARS, FOOD, HEADING_ACROSS, HEADING_ALONG, NUM_SCALARS, OTHER_BODY, OTHER_HEAD, OUTSIDE, OWN_BODY,
     ObservationEncoder, channels_per_view,
 )
 
@@ -63,7 +63,7 @@ def test_arena_edge_is_marked_outside(empty_arena):
     grid, scalars = encode_for_slot_zero(empty_arena)
     assert grid[OUTSIDE, 0].mean() > 0.9  # top row is beyond the edge
     assert grid[OUTSIDE, -1].mean() == 0.0
-    assert scalars.shape == (NUM_SCALARS,)
+    assert scalars.shape == (NUM_SCALARS + ENCLOSURE_SCALARS,)
     assert 0.0 < scalars[4].item() < 0.5  # border distance
 
 
