@@ -76,6 +76,13 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   share of the wall and the victim's size, half as much again for each extra victim. Both are
   potential differences, paid as the trap tightens and returned as it loosens or the victim
   escapes, so trapping never pays more than finishing the kill.
+- **Teams** (`--arena.team_size`, 1 by default for none): learners, and opponents, play in
+  teams of consecutive slots. Teammates are drawn in their own channel, and each snake knows
+  where up to two teammates are even out of view (`--observation.teammates`). A teammate's
+  kill pays each other teammate `team_kill_share` (half) of it; killing a teammate costs
+  `friendly_fire_penalty` instead of paying a bonus. Teammates' bodies don't count as a trap,
+  and a trap closed by several teammates credits each of them with the whole team's share.
+  Not yet in the gauntlet or the bridge.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from the league) and scripted bots. The league keeps recent snapshots (one per
   25 updates) and an archive across the whole run (one per 250); worlds are split into four

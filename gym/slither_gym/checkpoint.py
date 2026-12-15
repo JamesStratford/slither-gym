@@ -12,7 +12,7 @@ from slither_gym.config import (
 from slither_gym.env import scalar_count, scalar_layout
 from slither_gym import prediction
 from slither_gym.network import ActorCritic
-from slither_gym.observation import channels_per_view, num_views, observation_channels
+from slither_gym.observation import channel_names, num_views, observation_channels
 
 # The weights whose input width depends on the observation.
 INPUT_WEIGHT = "cnn.0.conv.weight"
@@ -22,7 +22,7 @@ SCALAR_WEIGHT = "scalar_encoder.0.weight"
 # checkpoints were trained with (new runs get the dataclass default instead).
 _LEGACY_DEFAULTS = {
     "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False,
-                    "enclosure": False},
+                    "enclosure": False, "teammates": False},
     "arena": {"action_delay_max": 0},
     "network": {"memory_size": 0, "blocks_per_stage": 2, "opponent_prediction": False},
     "exploiter": {"worlds": 0},
@@ -65,7 +65,7 @@ def input_widenings(saved: ObservationConfig, wanted: ObservationConfig) -> dict
     observation change alters what the existing inputs mean, and the trained weights would no
     longer fit.
     """
-    added = ("motion_channels", "previous_action", "enclosure")
+    added = ("motion_channels", "previous_action", "enclosure", "teammates")
     if replace(saved, **{name: getattr(wanted, name) for name in added}) != wanted:
         raise ValueError("a resumed checkpoint can gain inputs, but its other observation settings must stay as trained")
     if any(getattr(saved, name) and not getattr(wanted, name) for name in added):
@@ -102,7 +102,7 @@ def adapt_policy_state(state: dict, saved: ObservationConfig, wanted: Observatio
 
 def _channel_layout(config: ObservationConfig) -> list[tuple[int, int]]:
     """(view, channel kind) for each input channel, in order."""
-    return [(view, kind) for view in range(num_views(config)) for kind in range(channels_per_view(config))]
+    return [(view, name) for view in range(num_views(config)) for name in channel_names(config)]
 
 
 def load_policy(path: str | Path, device: torch.device | str) -> tuple[ActorCritic, TrainConfig]:

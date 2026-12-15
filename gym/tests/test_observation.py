@@ -5,7 +5,7 @@ import torch
 
 from slither_gym.config import ObservationConfig
 from slither_gym.observation import (
-    ENCLOSURE_SCALARS, FOOD, HEADING_ACROSS, HEADING_ALONG, NUM_SCALARS, OTHER_BODY, OTHER_HEAD, OUTSIDE, OWN_BODY,
+    ENCLOSURE_SCALARS, FOOD, TEAMMATE_SCALARS, HEADING_ACROSS, HEADING_ALONG, NUM_SCALARS, OTHER_BODY, OTHER_HEAD, OUTSIDE, OWN_BODY,
     ObservationEncoder, channels_per_view,
 )
 
@@ -63,7 +63,7 @@ def test_arena_edge_is_marked_outside(empty_arena):
     grid, scalars = encode_for_slot_zero(empty_arena)
     assert grid[OUTSIDE, 0].mean() > 0.9  # top row is beyond the edge
     assert grid[OUTSIDE, -1].mean() == 0.0
-    assert scalars.shape == (NUM_SCALARS + ENCLOSURE_SCALARS,)
+    assert scalars.shape == (NUM_SCALARS + ENCLOSURE_SCALARS + TEAMMATE_SCALARS,)
     assert 0.0 < scalars[4].item() < 0.5  # border distance
 
 
@@ -103,6 +103,6 @@ def test_heading_channels_show_where_other_snakes_are_going(empty_arena):
 
 def test_motion_channels_can_be_disabled(empty_arena):
     place_snake(empty_arena, 0, 0, (0.0, 0.0), heading=0.0)
-    encoder = ObservationEncoder(replace(CONFIG, motion_channels=False), empty_arena.config.boost_min_score)
+    encoder = ObservationEncoder(replace(CONFIG, motion_channels=False, teammates=False), empty_arena.config.boost_min_score)
     grid, _ = encoder.encode(empty_arena.snapshot(), torch.tensor([0]))
     assert grid.shape[2] == 2 * 6

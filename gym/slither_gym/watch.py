@@ -18,13 +18,12 @@ from slither_gym.checkpoint import load_policy
 from slither_gym.config import TrainConfig
 from slither_gym.env import SelfPlayArena
 from slither_gym.network import forget
-from slither_gym.observation import channels_per_view
+from slither_gym.observation import channel_names, channels_per_view
 from slither_gym.sim import Snapshot
 
 WORLD_VIEW_SIZE = 800
 PANEL_WIDTH = 420
-CHANNEL_NAMES = ("food", "other bodies", "other heads", "relative size", "own body", "outside",
-                 "heading along", "heading across")
+
 VIEW_NAMES = ("coarse view", "fine view")
 LEARNER_COLOR, OPPONENT_COLOR = (90, 220, 120), (90, 150, 255)
 STRATEGY_COLORS = ((240, 160, 60), (200, 200, 90), (230, 110, 200), (235, 70, 70), (170, 110, 240), (140, 140, 140))
@@ -45,6 +44,7 @@ class Viewer:
         self.deterministic = False
         self.view_radius = env.encoder.config.view_radius * 1.3
         self.channels_per_view = channels_per_view(env.encoder.config)
+        self.channel_names = channel_names(env.encoder.config)
 
         pygame.init()
         self.screen = pygame.display.set_mode((WORLD_VIEW_SIZE + PANEL_WIDTH, WORLD_VIEW_SIZE))
@@ -160,7 +160,7 @@ class Viewer:
             x = WORLD_VIEW_SIZE + 10 + (view * 2 + kind % 2) * (cell + 10)
             y = 120 + (kind // 2) * (cell + 22)
             self.screen.blit(surface, (x, y))
-            self.screen.blit(self.font.render(CHANNEL_NAMES[kind], True, (200, 200, 200)), (x, y + cell + 2))
+            self.screen.blit(self.font.render(self.channel_names[kind], True, (200, 200, 200)), (x, y + cell + 2))
 
     def _draw_text(self, snapshot: Snapshot) -> None:
         score = snapshot.score[0, self.followed].item()

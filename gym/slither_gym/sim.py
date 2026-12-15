@@ -40,6 +40,7 @@ class Snapshot:
     food_value: torch.Tensor  # (B, F)
     food_alive: torch.Tensor  # (B, F) bool
     arena_radius: torch.Tensor  # (B,)
+    team: torch.Tensor | None = None  # (B, S) team ids; None means every snake plays alone
 
 
 @dataclass

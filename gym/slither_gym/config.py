@@ -69,6 +69,10 @@ class ArenaConfig:
     # 0..action_delay_max (0-133 ms at 15 decisions/s): the live game's ping plus the bridge.
     # Steering targets are absolute headings fixed when decided, as the bridge sends them.
     action_delay_max: int = 2
+    # Learners, and opponents, play in teams of this many consecutive slots (1 for no teams).
+    # Teammates see each other, share kill rewards and the credit for traps they close together;
+    # they can still crash into each other, which costs the one who caused it.
+    team_size: int = 1
 
     @property
     def bot_snakes_per_world(self) -> int:
@@ -95,6 +99,9 @@ class ObservationConfig:
     # Append how enclosed the snake is (see enclosure.py): blocked share, the widest gap's
     # direction and width, and how tightly it holds its best-trapped victim and how many.
     enclosure: bool = True
+    # Mark teammates' bodies in their own channel, and append where up to two teammates are
+    # (distance, bearing and heading), even out of view: the shared awareness a team plays with.
+    teammates: bool = True
 
 
 @dataclass
@@ -142,6 +149,8 @@ class RewardConfig:
     entrapped_penalty: float = 0.5
     entrapping_reward: float = 0.5
     entrapping_extra_victim: float = 0.5
+    team_kill_share: float = 0.5  # of a teammate's kill reward, paid to each other teammate
+    friendly_fire_penalty: float = 1.0  # for killing a teammate, instead of a kill reward
     alive_bonus: float = 0.0
 
 
