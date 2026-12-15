@@ -6,7 +6,8 @@ from pathlib import Path
 import torch
 
 from slither_gym.config import (
-    ArenaConfig, GameConstants, NetworkConfig, ObservationConfig, PPOConfig, RewardConfig, TrainConfig,
+    ArenaConfig, ExploiterConfig, GameConstants, NetworkConfig, ObservationConfig, PPOConfig, RewardConfig,
+    TrainConfig,
 )
 from slither_gym.env import scalar_count
 from slither_gym.network import ActorCritic
@@ -22,6 +23,7 @@ _LEGACY_DEFAULTS = {
     "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False},
     "arena": {"action_delay_max": 0},
     "network": {"memory_size": 0, "blocks_per_stage": 2},
+    "exploiter": {"worlds": 0},
     "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0, "corpse_food_per_score": 0.0},
 }
 
@@ -38,6 +40,7 @@ def config_from_dict(data: dict) -> TrainConfig:
         network=NetworkConfig(**section("network")),
         reward=RewardConfig(**section("reward")),
         ppo=PPOConfig(**section("ppo")),
+        exploiter=ExploiterConfig(**section("exploiter")),
     )
 
 

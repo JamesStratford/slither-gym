@@ -25,6 +25,7 @@ from slither_gym.network import Memory, forget
 from slither_gym.opponents import OpponentPlayers
 
 LEAGUE_FILE = "league.pt"  # beside the checkpoints, so update_*.pt files stay small
+EXPLOITER_FILE = "exploiter.pt"
 
 
 class RewardScaler:
@@ -179,9 +180,7 @@ class PPOTrainer:
         self.policy = build_policy(config).to(device).to(memory_format=torch.channels_last)
         self.uses_memory = config.network.memory_size > 0
         self.learner_memory = self.policy.initial_memory(self.num_agents, device)
-        self.optimizer = torch.optim.Adam(
-            self.policy.parameters(), lr=self.ppo.learning_rate, eps=1e-5, fused=device.type == "cuda"
-        )
+        self.optimizer = self._new_optimizer()
         # Static shapes: each batch size (learners, opponents, minibatch) gets specialised kernels.
         maybe_compile = (lambda fn: torch.compile(fn, dynamic=False)) if compile else (lambda fn: fn)
         self._policy_act = maybe_compile(self.policy.act)
@@ -199,6 +198,20 @@ class PPOTrainer:
         self.update = 0
         self.global_step = 0
         self.writer = SummaryWriter(str(run_dir))
+        self.observation: Observation | None = None
+        self.exploiter = None
+        if config.exploiter.worlds:
+            from slither_gym.exploiters import ExploiterProgram  # it builds trainers of its own
+
+            self.exploiter = ExploiterProgram(self, compile)
+
+    def _new_optimizer(self) -> torch.optim.Optimizer:
+        return torch.optim.Adam(
+            self.policy.parameters(), lr=self.ppo.learning_rate, eps=1e-5, fused=self.device.type == "cuda"
+        )
+
+    def reset_optimizer(self) -> None:
+        self.optimizer = self._new_optimizer()
 
     # ------------------------------------------------------------------ persistence
 
@@ -225,6 +238,8 @@ class PPOTrainer:
         self.global_step = checkpoint["global_step"]
         self.reward_scaler.load_state_dict(checkpoint["reward_scaler"])
         self._load_league(path.parent / LEAGUE_FILE)
+        if self.exploiter:
+            self.exploiter.restore(path.parent / EXPLOITER_FILE)
 
     def _index_optimizer_state_like_this_policy(self, optimizer: dict, saved: TrainConfig) -> None:
         """Re-key Adam's per-parameter state from the checkpoint's parameter order to this policy's.
@@ -294,24 +309,40 @@ class PPOTrainer:
     # ------------------------------------------------------------------ main loop
 
     def train(self) -> None:
-        observation = self.env.reset()
-        self.opponents.choose(self.league, self.league_rng)
         while self.update < self.num_updates:
             started = time.perf_counter()
-            self._set_learning_rate()
-            rollout, observation = self._collect_rollout(observation)
-            rollout_seconds = time.perf_counter() - started
-            metrics = self._optimize(rollout)
-            self.update += 1
-            self.global_step += self.steps_per_update
-            metrics["time/rollout_s"] = rollout_seconds
+            metrics = self.run_update()
+            if self.exploiter:
+                metrics.update(self.exploiter.step())
             metrics["time/steps_per_second"] = self.steps_per_update / (time.perf_counter() - started)
-            metrics.update(self._manage_opponents())
-            self._log(metrics)
+            self.record(metrics)
+            self._print_progress(metrics)
             if self.update % self.ppo.checkpoint_interval == 0:
                 self._save_periodic_checkpoint()
         self._save_periodic_checkpoint()
         self.writer.close()
+
+    def run_update(self) -> dict[str, float]:
+        """Collect one rollout and learn from it. Returns the update's metrics."""
+        if self.observation is None:
+            self.observation = self.env.reset()
+            self.opponents.choose(self.league, self.league_rng)
+        started = time.perf_counter()
+        self._set_learning_rate()
+        rollout, self.observation = self._collect_rollout(self.observation)
+        rollout_seconds = time.perf_counter() - started
+        metrics = self._optimize(rollout)
+        self.update += 1
+        self.global_step += self.steps_per_update
+        metrics["time/rollout_s"] = rollout_seconds
+        metrics.update(self._manage_opponents())
+        metrics.update(self.episode_stats.summary())
+        self.episode_stats.reset()
+        return metrics
+
+    def record(self, metrics: dict[str, float]) -> None:
+        for name, value in metrics.items():
+            self.writer.add_scalar(name, value, self.global_step)
 
     def _set_learning_rate(self) -> None:
         fraction_left = 1.0 - self.update / self.num_updates if self.ppo.anneal_lr else 1.0
@@ -334,6 +365,8 @@ class PPOTrainer:
         self.save_checkpoint(checkpoints / "latest.pt")
         self.save_checkpoint(checkpoints / f"update_{self.update:06d}.pt")
         torch.save(self.league.state_dict(), checkpoints / LEAGUE_FILE)
+        if self.exploiter:
+            torch.save(self.exploiter.state_dict(), checkpoints / EXPLOITER_FILE)
 
     # ------------------------------------------------------------------ rollout
 
@@ -456,11 +489,8 @@ class PPOTrainer:
 
     # ------------------------------------------------------------------ logging
 
-    def _log(self, metrics: dict[str, float]) -> None:
-        metrics.update(self.episode_stats.summary())
-        self.episode_stats.reset()
-        for name, value in metrics.items():
-            self.writer.add_scalar(name, value, self.global_step)
+    def _print_progress(self, metrics: dict[str, float]) -> None:
+        exploiter = self.exploiter.progress() if self.exploiter else ""
         print(
             f"update {self.update:5d} | steps {self.global_step / 1e6:8.2f}M | "
             f"sps {metrics['time/steps_per_second']:7.0f} | "
@@ -468,7 +498,7 @@ class PPOTrainer:
             f"best {metrics['episode/best_score']:7.0f} | len {metrics['episode/length']:6.1f} | "
             f"kills {metrics['episode/kills']:.3f} prey {metrics['episode/prey_score']:6.0f} corpse {metrics['episode/corpse_eaten']:5.0f} | boost {metrics['rollout/boost_rate']:.2f} | "
             f"ent {metrics['loss/entropy']:.2f} kl {metrics['loss/approx_kl']:.4f} "
-            f"ev {metrics['loss/explained_variance']:.2f} | vs league {self.win_rate_against_league:.0%}",
+            f"ev {metrics['loss/explained_variance']:.2f} | vs league {self.win_rate_against_league:.0%}{exploiter}",
             flush=True,
         )
 
