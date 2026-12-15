@@ -93,12 +93,12 @@ same server, and keep following it when it moves (a respawn without `--server` u
 new server):
 
 ```sh
-cargo run --release -- --headless --browser --policy ws://127.0.0.1:10043             # client A, prints its pid
-cargo run --release -- --headless --browser --relay 127.0.0.1:10045 --join-on-pid 1234  # client B follows A
+cargo run --release -- --headless --browser --policy ws://127.0.0.1:10043                    # client A, prints its pid
+cargo run --release -- --headless --browser --policy ws://127.0.0.1:10043 --join-on-pid 1234 # client B follows A
 ```
 
-Give each client on the machine its own `--relay` port (and its own bridge, if they are steered by
-different policies). Clients find each other through small files in the temp folder
+With `--browser` each client picks its own free relay port, so any number can run side by side and
+share one bridge. Clients find each other through small files in the temp folder
 (`slither-client/<pid>.server`), refreshed every 2 s; the follower notices a move within a second
 or two and rejoins, about 6 s end to end, leaving its current game to do so. `--join-on-pid` works
 with `--browser` and cannot be combined with `--server`.
@@ -117,9 +117,10 @@ The throwaway profile turns off two Chrome behaviours that would otherwise stop 
 The mouse steers (left button or space boosts), `P` hands the snake back to the
 browser's own mouse and takes it again, the mouse wheel zooms, `Esc` quits.
 
-Options: `--relay <addr>` changes where the userscript connects (default `127.0.0.1:10044`; change
-`RELAY_URL` in the userscript to match), and `--status-interval <seconds>` sets how often headless
-mode prints a status line.
+Options: `--relay <addr>` changes where the relay listens. Without `--browser` it defaults to
+`127.0.0.1:10044`, where a hand-installed userscript connects (change `RELAY_URL` in the userscript
+to match); with `--browser` a free port is picked unless you give one. `--status-interval <seconds>`
+sets how often headless mode prints a status line.
 
 ## How it fits together
 

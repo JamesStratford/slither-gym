@@ -65,9 +65,16 @@ impl From<Option<Steering>> for BrowserCommand {
     }
 }
 
+/// Open the relay's listening socket. Port 0 takes any free port; the listener's address says which.
+pub async fn listen(address: SocketAddr) -> anyhow::Result<TcpListener> {
+    TcpListener::bind(address).await.with_context(|| {
+        format!("listening for the browser on {address} (is another client using that port? pass --relay with another one)")
+    })
+}
+
 /// Serve one browser at a time, forever.
-pub async fn serve_browser(address: SocketAddr, shared: Arc<Shared>, to_browser: ToBrowser) -> anyhow::Result<()> {
-    let listener = TcpListener::bind(address).await.with_context(|| format!("listening for the browser on {address}"))?;
+pub async fn serve_browser(listener: TcpListener, shared: Arc<Shared>, to_browser: ToBrowser) -> anyhow::Result<()> {
+    let address = listener.local_addr()?;
     eprintln!("relay: waiting for the browser on ws://{address}");
     loop {
         let (stream, peer) = listener.accept().await?;
@@ -200,13 +207,12 @@ mod tests {
 
     #[tokio::test]
     async fn browser_packets_reach_the_world_and_steering_reaches_the_browser() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
         let shared = Arc::new(Shared::default());
         let (steer, steering) = watch::channel(None);
         let (_no_server, server) = watch::channel(None);
-        tokio::spawn(serve_browser(address, shared.clone(), to_browser(steering, server)));
+        tokio::spawn(serve_browser(listener, shared.clone(), to_browser(steering, server)));
 
         let (mut browser, _) = loop {
             match connect_async(format!("ws://{address}")).await {
@@ -236,12 +242,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_server_to_follow_reaches_the_browser_on_connect_and_on_change() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let listener = listen("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let address = listener.local_addr().unwrap();
-        drop(listener);
         let (_steer, steering) = watch::channel(None);
         let (follow, server) = watch::channel(Some("94.20.222.150:444".parse().unwrap()));
-        tokio::spawn(serve_browser(address, Arc::new(Shared::default()), to_browser(steering, server)));
+        tokio::spawn(serve_browser(listener, Arc::new(Shared::default()), to_browser(steering, server)));
 
         let (mut browser, _) = loop {
             match connect_async(format!("ws://{address}")).await {
