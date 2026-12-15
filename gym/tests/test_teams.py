@@ -42,21 +42,38 @@ def kill(events: DecisionEvents, killer: int, victim: int, victim_score: float =
     events.kills[0, killer] += 1
 
 
-def test_teammates_share_a_kill_and_pay_for_friendly_fire():
+def test_nearby_teammates_share_a_kill_and_friendly_fire_costs_more_than_dying():
     env = team_env()  # teams: slots 0+1, slots 2+3
     worth = REWARD.kill_bonus + REWARD.kill_bonus_per_log_victim_score * math.log(1000.0 / env.config.start_score)
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)
 
-    events = quiet_events(env)
-    kill(events, killer=0, victim=2)
-    kills = env._kill_reward(events)[0]
-    assert kills[0].item() == pytest.approx(worth)
-    assert kills[1].item() == pytest.approx(REWARD.team_kill_share * worth)  # the teammate's share
-    assert kills[3].item() == 0.0  # the victim's teammate gets nothing
+    for teammate_at, share in (((500.0, 0.0), REWARD.team_kill_share),  # an assist
+                               ((0.0, 3000.0), REWARD.distant_team_kill_share)):  # elsewhere in the arena
+        place_snake(env.arena, 0, 1, teammate_at, heading=0.0)
+        events = quiet_events(env)
+        kill(events, killer=0, victim=2)
+        kills = env._kill_reward(events)[0]
+        assert kills[0].item() == pytest.approx(worth)
+        assert kills[1].item() == pytest.approx(share * worth)
+        assert kills[3].item() == 0.0  # the victim's teammate gets nothing
 
     events = quiet_events(env)
     kill(events, killer=0, victim=1)
     assert env._kill_reward(events)[0, 0].item() == pytest.approx(-REWARD.friendly_fire_penalty)
+    assert REWARD.friendly_fire_penalty > REWARD.death_base
     assert env._friendly_kills_by_learners(events).item() == 1
+
+
+def test_teammates_in_range_raise_the_cohesion_potential():
+    env = team_env()
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 1, (800.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 2, (0.0, 3000.0), heading=0.0)
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)
+    potential = env._cohesion_potential()[0]
+    assert potential[:2].tolist() == pytest.approx([REWARD.cohesion_reward] * 2)
+    assert potential[2:4].tolist() == [0.0, 0.0]  # teammates 2 and 3 are 6000 apart
 
 
 def test_teammates_are_marked_and_known_out_of_view():

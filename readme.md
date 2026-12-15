@@ -79,8 +79,10 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
 - **Teams** (`--arena.team_size`, 1 by default for none): learners, and opponents, play in
   teams of consecutive slots. Teammates are drawn in their own channel, and each snake knows
   where up to two teammates are even out of view (`--observation.teammates`). A teammate's
-  kill pays each other teammate `team_kill_share` (half) of it; killing a teammate costs
-  `friendly_fire_penalty` instead of paying a bonus. Teammates' bodies don't count as a trap,
+  kill pays each other teammate within 1,000 units of the killer half of it (an assist) and
+  others a tenth; a teammate within 1,200 units adds 0.1 to a potential-based cohesion reward,
+  paid on closing in and returned on drifting off; killing a teammate costs 2.0, more than
+  dying. Teammates' bodies don't count as a trap,
   and a trap closed by several teammates credits each of them with the whole team's share.
   Only `--arena.team_world_share` of the worlds (half by default) play in teams; the rest
   play solo, so the policy stays as strong alone as with teammates. Not yet in the gauntlet

@@ -150,7 +150,8 @@ class SelfPlayArena:
         self.action_delay = torch.zeros(shape, dtype=torch.long, device=self.device)
         self.enclosure_potential = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world,
                                                device=self.device)
-        self.shapes_enclosure = bool(config.reward.entrapped_penalty or config.reward.entrapping_reward)
+        self.shapes_enclosure = bool(config.reward.entrapped_penalty or config.reward.entrapping_reward
+                                     or (config.reward.cohesion_reward and arena_config.team_size > 1))
         self.trap_tally = torch.zeros(3, device=self.device)  # learner-decisions: all, trapped, trapping
         self.friendly_kills = torch.zeros((), device=self.device)  # teammates killed by learners
         self.life = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, dtype=torch.long,
@@ -228,6 +229,7 @@ class SelfPlayArena:
         snake that died this decision ends its life at potential 0.
         """
         potential, trapped, trapping = self._enclosure_potential(enclosure.measure(self.snapshot()))
+        potential = potential + self._cohesion_potential()
         shaping = self.discount * potential.masked_fill(died, 0.0) - self.enclosure_potential
         self.enclosure_potential = potential
         learners = slice(0, self.num_learners)
@@ -319,11 +321,30 @@ class SelfPlayArena:
         friendly = self._friendly(events)
         worth = config.kill_bonus + config.kill_bonus_per_log_victim_score * self._log_size(events.score_at_death)
         earned = self._credit_to_killers(events, worth * ~friendly)  # (B, S) by killer
-        teams = self.team_of_slot.shape[1]  # ids never exceed the slot count
-        team_earned = torch.zeros(self.num_worlds, teams, device=self.device).scatter_add_(1, self.team_of_slot, earned)
-        teammates_earned = team_earned.gather(1, self.team_of_slot) - earned
+        near = self._teammates_within(config.assist_radius).float()  # (B, M, K): M near teammate K
+        teammates = self._teammates().float()
+        assisted = torch.einsum("bmk,bk->bm", near, earned)  # kills by teammates this snake was near
+        distant = torch.einsum("bmk,bk->bm", teammates - near, earned)
         friendly_kills = self._credit_to_killers(events, friendly.float())
-        return earned + config.team_kill_share * teammates_earned - config.friendly_fire_penalty * friendly_kills
+        return (earned + config.team_kill_share * assisted + config.distant_team_kill_share * distant
+                - config.friendly_fire_penalty * friendly_kills)
+
+    def _teammates(self) -> torch.Tensor:
+        """(B, S, S) whether two different slots are on the same team."""
+        same = self.team_of_slot[:, :, None] == self.team_of_slot[:, None, :]
+        return same & ~torch.eye(same.shape[1], dtype=torch.bool, device=self.device)
+
+    def _teammates_within(self, radius: float) -> torch.Tensor:
+        """(B, S, S) living teammates whose heads are within `radius` of each other."""
+        heads = self.arena.head_xy
+        close = ((heads[:, :, None] - heads[:, None, :]) ** 2).sum(-1) < radius**2
+        alive = self.arena.alive
+        return self._teammates() & close & alive[:, :, None] & alive[:, None, :]
+
+    def _cohesion_potential(self) -> torch.Tensor:
+        """(B, S) `cohesion_reward` per teammate in range: a team that hunts close scores higher."""
+        config = self.reward_config
+        return config.cohesion_reward * self._teammates_within(config.cohesion_radius).float().sum(-1)
 
     def _log_size(self, score: torch.Tensor) -> torch.Tensor:
         """ln(score / start score), 0 for snakes at or below the starting size."""
