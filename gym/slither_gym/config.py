@@ -161,10 +161,13 @@ class RewardConfig:
     # into range and returned on leaving it, so teams learn to hunt close without huddling.
     cohesion_reward: float = 0.1
     cohesion_radius: float = 1200.0
-    # Potential-based pull towards the nearest teammate from anywhere: -`regroup_reward` times its
-    # distance as a share of `regroup_range`, so closing in from across the map pays as it happens.
-    regroup_reward: float = 0.3
+    # Potential-based pull towards the nearest teammate from anywhere, on a log scale: from
+    # -`regroup_reward` at `regroup_range` apart to 0 alongside, with every halving of the
+    # distance (beyond `regroup_scale`) worth about the same, from across the live map down to
+    # the few thousand units of a training arena.
+    regroup_reward: float = 0.5
     regroup_range: float = 20000.0
+    regroup_scale: float = 500.0
     friendly_fire_penalty: float = 2.0  # for killing a teammate: more than dying costs
     alive_bonus: float = 0.0
 

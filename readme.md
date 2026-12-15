@@ -81,8 +81,9 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   where up to two teammates are even out of view (`--observation.teammates`). A teammate's
   kill pays each other teammate within 1,000 units of the killer half of it (an assist) and
   others a tenth; a teammate within 1,200 units adds 0.1 to a potential-based cohesion reward,
-  paid on closing in and returned on drifting off; a regroup pull worth up to 0.3 rewards
-  closing on the nearest teammate from anywhere in the arena (teammates' distance is read on a
+  paid on closing in and returned on drifting off; a log-scaled regroup pull worth up to 0.5
+  rewards closing on the nearest teammate from anywhere in the arena, every halving of the
+  distance paying about the same (teammates' distance is read on a
   log scale out to 40 view radii); killing a teammate costs 2.0, more than dying. Teammates' bodies don't count as a trap,
   and a trap closed by several teammates credits each of them with the whole team's share.
   Only `--arena.team_world_share` of the worlds (half by default) play in teams; the rest
