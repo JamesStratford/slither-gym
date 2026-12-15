@@ -68,9 +68,17 @@ cargo run --release -- --browser                                            # wi
 
 Options: `--show-browser` gives Chrome a visible window (it is headless otherwise), `--chrome <path>`
 picks the binary when it is not found automatically, and `--nick <name>` sets the name over the
-snake. A Chrome, Chromium or Edge install is required. Chrome blocks the ad-heavy slither.io domain
-with its built-in Safe Browsing / ad filter, so the throwaway profile is launched with those content
-blocks turned off; if a launch is blocked anyway the client simply relaunches.
+snake. A Chrome, Chromium or Edge install is required. Exiting the client (`Ctrl-C`, `Esc` in the
+window) closes the browser it launched.
+
+The throwaway profile turns off two Chrome behaviours that would otherwise stop the game:
+
+- **HTTPS upgrades.** slither serves its game only over plain HTTP (it needs insecure `ws://`
+  sockets) and redirects HTTPS back to HTTP; Chrome keeps re-upgrading, and the loop ends in
+  `ERR_BLOCKED_BY_CLIENT`. The client also opens `http://slither.com/io` directly, which is where
+  slither.io sends browsers anyway.
+- **Local Network Access.** The injected script on slither's public page connects to this client on
+  localhost, which Chrome otherwise holds behind a permission prompt that nobody can answer headless.
 
 ## Window controls
 

@@ -99,11 +99,48 @@ fn main() -> anyhow::Result<()> {
         let runtime = tokio::runtime::Runtime::new().expect("starting the network runtime");
         if let Err(error) = runtime.block_on(network) {
             eprintln!("network stopped: {error:#}");
+            browser::close_launched();
             std::process::exit(1);
         }
     })?;
-    macroquad::Window::from_config(render::window_config(), render::run(shared, steering, control));
+    macroquad::Window::from_config(render::window_config(), async move {
+        render::run(shared, steering, control).await;
+        browser::close_launched();
+    });
     Ok(())
+}
+
+/// On Ctrl-C (or the console window closing, on Windows), close the browsers `--browser` launched
+/// before exiting; the exit itself would leave them running.
+async fn close_browsers_on_interrupt() {
+    wait_for_interrupt().await;
+    browser::close_launched();
+    std::process::exit(130);
+}
+
+async fn wait_for_interrupt() {
+    let ctrl_c = async {
+        if tokio::signal::ctrl_c().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(windows)]
+    {
+        let console_closed = async {
+            match tokio::signal::windows::ctrl_close() {
+                Ok(mut closed) => {
+                    closed.recv().await;
+                }
+                Err(_) => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = ctrl_c => {}
+            _ = console_closed => {}
+        }
+    }
+    #[cfg(not(windows))]
+    ctrl_c.await;
 }
 
 async fn run_network(
@@ -122,6 +159,7 @@ async fn run_network(
         return direct::run(join, shared, steering_updates).await;
     }
     if let Some(options) = browser {
+        tokio::spawn(close_browsers_on_interrupt());
         tokio::spawn(browser::run(options));
     }
     relay::serve_browser(relay_address, shared, steering_updates).await

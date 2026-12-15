@@ -10,6 +10,8 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context as _};
@@ -22,7 +24,22 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Where the injected userscript expects the relay, so a custom `--relay` is rewritten to match.
 const DEFAULT_RELAY_IN_SCRIPT: &str = "ws://127.0.0.1:10044";
-const SLITHER_URL: &str = "http://slither.io/";
+/// The game's own page, opened directly rather than through slither.io. slither.io answers HTTPS by
+/// redirecting back to plain HTTP (the game needs insecure `ws://` sockets), and Chrome keeps
+/// re-upgrading it to HTTPS because slither.io's DNS advertises HTTPS; after a few rounds it gives up
+/// with `ERR_BLOCKED_BY_CLIENT`. slither.io ends that loop by sending browsers here anyway.
+const SLITHER_URL: &str = "http://slither.com/io";
+/// Chrome features that rewrite `http://` navigations to `https://`. slither only serves its game
+/// over HTTP, so they are turned off for the throwaway profile. Chrome ignores names a given build
+/// does not know, so the list covers several releases' names for the same behaviour.
+const HTTPS_UPGRADE_FEATURES: &str = "HttpsUpgrades,HttpsFirstBalancedMode,HttpsFirstBalancedModeAutoEnable,\
+HttpsFirstModeV2ForTypicallySecureUsers,HttpsFirstModeIncognito,HttpsFirstModeForAdvancedProtectionUsers,\
+HttpsFirstModeV2,HttpsFirstModeDefault,UseDnsHttpsSvcb";
+/// Chrome features that make a public page ask permission before it connects to the local machine.
+/// The injected relay script, running on slither's public page, connects to this client on
+/// localhost, and a headless browser has nobody to grant the prompt, so the check is turned off.
+const LOCAL_NETWORK_ACCESS_FEATURES: &str = "LocalNetworkAccessChecks,LocalNetworkAccessChecksWebSockets,\
+LocalNetworkAccessChecksWebRTC,PrivateNetworkAccessRestrictions,PrivateNetworkAccessForWorkers";
 const DEBUGGER_POLL: Duration = Duration::from_millis(200);
 const DEBUGGER_ATTEMPTS: u32 = 50;
 const RESTART_DELAY: Duration = Duration::from_secs(3);
@@ -39,6 +56,18 @@ pub struct Options {
     pub relay: SocketAddr,
 }
 
+/// Process ids of the browsers this client has launched and not yet closed.
+static LAUNCHED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Close every browser this client launched. Call it before the process exits: exiting skips the
+/// drop that would otherwise kill them, and they would keep running headless in the background.
+pub fn close_launched() {
+    let launched = std::mem::take(&mut *LAUNCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    for pid in launched {
+        kill_process_tree(pid);
+    }
+}
+
 /// Keep a Chrome attached and playing, relaunching it if it exits or the DevTools link drops.
 pub async fn run(options: Options) -> anyhow::Result<()> {
     loop {
@@ -53,13 +82,35 @@ async fn launch_and_inject(options: &Options) -> anyhow::Result<()> {
     let binary = resolve_chrome(options.chrome_path.as_deref())?;
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_millis());
     let data_dir = std::env::temp_dir().join(format!("slither-chrome-{}-{stamp}", std::process::id()));
-    prepare_profile(&data_dir)?;
     let mut child = spawn_chrome(&binary, &data_dir, options)?;
+    let pid = child.id().context("the launched browser has no process id")?;
+    LAUNCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(pid);
     eprintln!("browser: launched {}", binary.display());
 
     let result = drive(options, &data_dir, &mut child).await;
-    let _ = child.start_kill();
+    LAUNCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|&launched| launched != pid);
+    kill_process_tree(pid);
     result
+}
+
+/// Kill a browser and the renderer processes it started. A browser that has already exited is fine,
+/// so the outcome is not checked.
+#[cfg(target_os = "windows")]
+fn kill_process_tree(pid: u32) {
+    let _ = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(target_os = "windows"))]
+fn kill_process_tree(pid: u32) {
+    let _ = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
 }
 
 /// Connect to the freshly launched Chrome, inject the relay, open slither, and stay attached.
@@ -79,9 +130,9 @@ async fn drive(options: &Options, data_dir: &PathBuf, child: &mut Child) -> anyh
     call(&mut devtools, 4, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }), session).await?;
     let navigated = call(&mut devtools, 5, "Page.navigate", json!({ "url": SLITHER_URL }), session).await?;
     if let Some(error) = navigated["errorText"].as_str() {
-        bail!("Chrome could not open slither.io ({error})");
+        bail!("Chrome could not open {SLITHER_URL} ({error})");
     }
-    eprintln!("browser: opened slither.io and injected the relay ({})", if options.headless { "headless" } else { "windowed" });
+    eprintln!("browser: opened {SLITHER_URL} and injected the relay ({})", if options.headless { "headless" } else { "windowed" });
 
     // The relay script only auto-plays after a first game; start that first game from here.
     press_play(&mut devtools, session, &options.nick).await?;
@@ -134,17 +185,6 @@ fn relay_script(relay: SocketAddr) -> String {
     SCRIPT.replace(DEFAULT_RELAY_IN_SCRIPT, &format!("ws://{relay}"))
 }
 
-/// Seed the throwaway profile with Safe Browsing turned off. Chrome's Safe Browsing blocklists the
-/// ad-heavy slither.io domain (`ERR_BLOCKED_BY_CLIENT`), and the setting lives in a profile
-/// preference, not a command-line flag, so it has to be written before Chrome starts.
-fn prepare_profile(data_dir: &PathBuf) -> anyhow::Result<()> {
-    let default = data_dir.join("Default");
-    std::fs::create_dir_all(&default).with_context(|| format!("creating the Chrome profile at {}", default.display()))?;
-    let preferences = r#"{"safebrowsing":{"enabled":false,"enhanced":false}}"#;
-    std::fs::write(default.join("Preferences"), preferences).context("writing the Chrome profile preferences")?;
-    Ok(())
-}
-
 fn spawn_chrome(binary: &PathBuf, data_dir: &PathBuf, options: &Options) -> anyhow::Result<Child> {
     let mut command = Command::new(binary);
     command
@@ -162,21 +202,15 @@ fn spawn_chrome(binary: &PathBuf, data_dir: &PathBuf, options: &Options) -> anyh
         .arg("--disable-backgrounding-occluded-windows")
         .arg("--disable-renderer-backgrounding")
         .arg("--mute-audio")
-        // slither.io is ad-heavy; Chrome's "abusive ads" subresource filter blocks the page
-        // (ERR_BLOCKED_BY_CLIENT). Its blocklist ruleset arrives through the component updater and
-        // background networking, so stopping those keeps the filter from ever loading. Safe Browsing
-        // (off in the profile preferences too) and tracking prevention are also turned off, for this
-        // throwaway profile used only to play the game.
+        .arg(format!("--disable-features={HTTPS_UPGRADE_FEATURES},{LOCAL_NETWORK_ACCESS_FEATURES}"))
+        // A throwaway profile needs no updates; without background traffic Chrome also cannot pull a
+        // field-trial config that switches features (such as the HTTPS upgrades) back on.
         .arg("--disable-component-update")
         .arg("--disable-background-networking")
-        .arg("--disable-features=msEdgeTrackingPrevention,TrackingProtection,msSmartScreenProtection,SubresourceFilter,SafeBrowsingSubresourceFilter,AdTagging,SafeBrowsingEnhancedProtection,SafeBrowsingBetterTelemetryAcrossReports")
-        .arg("--safebrowsing-disable-download-protection")
-        .arg("--disable-client-side-phishing-detection")
-        .arg("--disable-popup-blocking")
         .arg("about:blank")
         .kill_on_drop(true)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     if options.headless {
         command.arg("--headless=new");
     }
