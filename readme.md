@@ -70,7 +70,11 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   Eating a dead snake's food pays a further 0.002 per unit, so the predator goes back to eat
   its kills; boost trails don't count, so this can't be farmed. Training logs
   `episode/prey_score` (total score of the snakes a life killed) and `episode/corpse_eaten`,
-  and the gauntlet reports prey score per minute. Encirclement is shaped from 80% of a
+  and the gauntlet reports prey score per minute. Killing a bigger snake adds
+  `giant_kill_bonus` (2) times ln(victim's score / killer's score): a small snake that cuts off
+  a giant 100 times its size earns about 9 extra. To practise it, the last bot slot of every
+  world always spawns as a behemoth of 5,000-25,000 score (`--arena.behemoths_per_world`);
+  its corpse is worth up to 25 in corpse reward. The gauntlet plays without behemoths. Encirclement is shaped from 80% of a
   snake's circle blocked to fully closed: the trapped snake pays up to `entrapped_penalty`
   (0.5), and the snakes forming the trap gain up to `entrapping_reward` (0.5) weighted by their
   share of the wall and the victim's size, half as much again for each extra victim. Both are

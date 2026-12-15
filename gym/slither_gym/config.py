@@ -54,6 +54,11 @@ class ArenaConfig:
     start_score: float = 10.0
     big_spawn_prob: float = 0.3
     big_spawn_score_range: tuple[float, float] = (50.0, 3000.0)
+    # The last bot slots of every world always spawn as behemoths (log-uniform in the range),
+    # like the giants of a live server, so the policy practises bringing down much bigger
+    # snakes. They keep the body length cap (max_segments), so they cost no extra compute.
+    behemoths_per_world: int = 1
+    behemoth_score_range: tuple[float, float] = (5000.0, 25000.0)
 
     boost_min_score: float = 20.0
     boost_cost_per_second: float = 4.0
@@ -149,6 +154,9 @@ class RewardConfig:
     kill_bonus: float = 1.0
     kill_bonus_per_log_victim_score: float = 0.5
     corpse_food_per_score: float = 0.002
+    # On top of the kill reward: `giant_kill_bonus` times ln(victim's score / killer's score)
+    # when the victim is bigger, so a small snake cutting off a giant earns the most of all.
+    giant_kill_bonus: float = 2.0
     entrapped_penalty: float = 0.5
     entrapping_reward: float = 0.5
     entrapping_extra_victim: float = 0.5

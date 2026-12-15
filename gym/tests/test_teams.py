@@ -47,6 +47,7 @@ def test_nearby_teammates_share_a_kill_and_friendly_fire_costs_more_than_dying()
     worth = REWARD.kill_bonus + REWARD.kill_bonus_per_log_victim_score * math.log(1000.0 / env.config.start_score)
     place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
     place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)
+    env.arena.score[0, 0] = 1000.0  # as big as its victims: no giant-kill bonus here
 
     for teammate_at, share in (((500.0, 0.0), REWARD.team_kill_share),  # an assist
                                ((0.0, 3000.0), REWARD.distant_team_kill_share)):  # elsewhere in the arena

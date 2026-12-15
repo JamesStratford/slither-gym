@@ -504,10 +504,11 @@ class PPOTrainer:
     def _trap_rates(self) -> dict[str, float]:
         """Share of learner decisions spent trapped (80%+ enclosed) and trapping someone, then reset."""
         decisions, trapped, trapping = self.env.trap_tally.tolist()
-        friendly_kills = self.env.friendly_kills.item()
+        friendly_kills, giant_kills = self.env.friendly_kills.item(), self.env.giant_kills.item()
         self.env.trap_tally.zero_()
         self.env.friendly_kills.zero_()
-        rates = {"rollout/friendly_kills": friendly_kills}
+        self.env.giant_kills.zero_()
+        rates = {"rollout/friendly_kills": friendly_kills, "rollout/giant_kills": giant_kills}
         if decisions:
             rates.update({"rollout/trapped": trapped / decisions, "rollout/trapping": trapping / decisions})
         teamed, distance, within = self.env.team_tally.tolist()
@@ -554,6 +555,8 @@ class PPOTrainer:
 
     def _print_progress(self, metrics: dict[str, float]) -> None:
         exploiter = self.exploiter.progress() if self.exploiter else ""
+        if "rollout/giant_kills" in metrics:
+            exploiter = f" | giant kills {metrics['rollout/giant_kills']:.0f}" + exploiter
         if "rollout/teammate_distance" in metrics:
             exploiter = (f" | teammate {metrics['rollout/teammate_distance']:.0f} away, "
                          f"{metrics['rollout/with_teammate']:.0%} close" + exploiter)
