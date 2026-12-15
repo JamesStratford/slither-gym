@@ -154,6 +154,8 @@ class SelfPlayArena:
                                      or (config.reward.cohesion_reward and arena_config.team_size > 1))
         self.trap_tally = torch.zeros(3, device=self.device)  # learner-decisions: all, trapped, trapping
         self.friendly_kills = torch.zeros((), device=self.device)  # teammates killed by learners
+        self.plays_in_teams = arena_config.team_size > 1
+        self.team_tally = torch.zeros(3, device=self.device)  # teamed learner-decisions, distance sum, within
         self.life = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, dtype=torch.long,
                                 device=self.device)  # counts each slot's lives
         self.life_steps = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, device=self.device)
@@ -218,6 +220,8 @@ class SelfPlayArena:
         stats = self._finished_learner_lives(events)
 
         self._start_new_lives(events.died)
+        if self.plays_in_teams:
+            self._record_team_spacing()
         if self.shapes_enclosure:
             reward = reward + self._enclosure_shaping(events.died)
         return StepOutcome(reward, events, stats)
@@ -347,13 +351,26 @@ class SelfPlayArena:
         config = self.reward_config
         if not config.regroup_reward:
             return torch.zeros_like(self.enclosure_potential)
+        nearest = self._nearest_teammate_distance()
+        apart = (nearest / config.regroup_range).clamp(max=1.0)
+        return torch.where(nearest.isfinite(), -config.regroup_reward * apart, torch.zeros_like(apart))
+
+    def _nearest_teammate_distance(self) -> torch.Tensor:
+        """(B, S) distance to the nearest living teammate's head; inf without one."""
         heads = self.arena.head_xy
         distance = ((heads[:, :, None] - heads[:, None, :]) ** 2).sum(-1).sqrt()
         alive = self.arena.alive
         teammates = self._teammates() & alive[:, :, None] & alive[:, None, :]
-        nearest = distance.masked_fill(~teammates, float("inf")).amin(-1)
-        apart = (nearest / config.regroup_range).clamp(max=1.0)
-        return torch.where(teammates.any(-1), -config.regroup_reward * apart, torch.zeros_like(apart))
+        return distance.masked_fill(~teammates, float("inf")).amin(-1)
+
+    def _record_team_spacing(self) -> None:
+        """Tally, over learners that have a living teammate, how far the nearest one is and
+        whether it's within cohesion range: whether teams are actually coming together."""
+        nearest = self._nearest_teammate_distance()[:, : self.num_learners]
+        teamed = nearest.isfinite()
+        within = teamed & (nearest < self.reward_config.cohesion_radius)
+        self.team_tally += torch.stack((teamed.float().sum(), nearest.masked_fill(~teamed, 0.0).sum(),
+                                        within.float().sum()))
 
     def _cohesion_potential(self) -> torch.Tensor:
         """(B, S) `cohesion_reward` per teammate in range: a team that hunts close scores higher."""

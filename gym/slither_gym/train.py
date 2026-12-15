@@ -510,6 +510,10 @@ class PPOTrainer:
         rates = {"rollout/friendly_kills": friendly_kills}
         if decisions:
             rates.update({"rollout/trapped": trapped / decisions, "rollout/trapping": trapping / decisions})
+        teamed, distance, within = self.env.team_tally.tolist()
+        self.env.team_tally.zero_()
+        if teamed:
+            rates.update({"rollout/teammate_distance": distance / teamed, "rollout/with_teammate": within / teamed})
         return rates
 
     def _optimize_minibatch(self, batch: Segments):
@@ -550,6 +554,9 @@ class PPOTrainer:
 
     def _print_progress(self, metrics: dict[str, float]) -> None:
         exploiter = self.exploiter.progress() if self.exploiter else ""
+        if "rollout/teammate_distance" in metrics:
+            exploiter = (f" | teammate {metrics['rollout/teammate_distance']:.0f} away, "
+                         f"{metrics['rollout/with_teammate']:.0%} close" + exploiter)
         if "rollout/trapped" in metrics:
             exploiter = (f" | trapped {metrics['rollout/trapped']:.1%} trapping {metrics['rollout/trapping']:.1%}"
                          + exploiter)

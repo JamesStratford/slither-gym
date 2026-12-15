@@ -151,3 +151,16 @@ def test_regrouping_pays_from_across_the_arena():
     assert potentials[0] < potentials[1] < potentials[2] < 0.0  # every step closer pays, from far out
     assert potentials[0] == pytest.approx(-REWARD.regroup_reward * 4000.0 / REWARD.regroup_range)
     assert env._regroup_potential()[0, 4].item() == 0.0  # the bot has no team to regroup with
+
+
+
+def test_team_spacing_is_tallied_for_learners_with_teammates():
+    env = team_env()
+    env.team_tally.zero_()
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 1, (800.0, 0.0), heading=0.0)  # close teammates
+    place_snake(env.arena, 0, 2, (0.0, 3000.0), heading=0.0)
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)  # 6000 apart
+    env._record_team_spacing()
+    teamed, distance, within = env.team_tally.tolist()
+    assert teamed == 4 and distance == pytest.approx(800.0 * 2 + 6000.0 * 2) and within == 2
