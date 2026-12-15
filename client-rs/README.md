@@ -71,6 +71,38 @@ picks the binary when it is not found automatically, and `--nick <name>` sets th
 snake. A Chrome, Chromium or Edge install is required. Exiting the client (`Ctrl-C`, `Esc` in the
 window) closes the browser it launched.
 
+### Choosing the server
+
+By default the game picks a server itself. To pick one:
+
+```sh
+cargo run --release -- --list-servers                                  # the live list, busiest first
+cargo run --release -- --browser --server 94.20.222.150:444 --nick clyde  # always join that server
+```
+
+`--server` points the game at that server before every Play, so respawns after a death go back to
+the same server. `--list-servers` shows each server's *room*: the number the game weights its own
+pick by, which behaves like spare capacity (higher is emptier) but is not a live player count. Each
+machine appears on ports 443, 444 and 475; the game's own pick uses only the entries it marks active
+(mostly port 444), but the others accept a forced join too.
+
+### Joining another client's server
+
+Each client prints its process id at startup (`client: pid 1234 ...`). Another client can join the
+same server, and keep following it when it moves (a respawn without `--server` usually lands on a
+new server):
+
+```sh
+cargo run --release -- --headless --browser --policy ws://127.0.0.1:10043             # client A, prints its pid
+cargo run --release -- --headless --browser --relay 127.0.0.1:10045 --join-on-pid 1234  # client B follows A
+```
+
+Give each client on the machine its own `--relay` port (and its own bridge, if they are steered by
+different policies). Clients find each other through small files in the temp folder
+(`slither-client/<pid>.server`), refreshed every 2 s; the follower notices a move within a second
+or two and rejoins, about 6 s end to end, leaving its current game to do so. `--join-on-pid` works
+with `--browser` and cannot be combined with `--server`.
+
 The throwaway profile turns off two Chrome behaviours that would otherwise stop the game:
 
 - **HTTPS upgrades.** slither serves its game only over plain HTTP (it needs insecure `ws://`

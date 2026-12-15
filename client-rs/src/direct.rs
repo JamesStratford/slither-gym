@@ -21,6 +21,7 @@
 //! browser to defeat their bot protection, which this client does not attempt.
 
 use std::f32::consts::TAU;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -73,8 +74,8 @@ pub struct Join {
     pub nick: String,
     /// Snake colour, 0..=8, as the official client's skin picker sends it.
     pub color: u8,
-    /// Force a single server `ip:port` instead of choosing from the live list.
-    pub server: Option<String>,
+    /// Force a single server instead of choosing from the live list.
+    pub server: Option<SocketAddr>,
 }
 
 /// The volatile pieces of the join, read from the live client when possible.
@@ -95,11 +96,23 @@ impl Default for Protocol {
     }
 }
 
+/// One game server from slither's live server list.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Server {
-    ip: String,
-    port: u16,
-    active: bool,
+pub struct Server {
+    pub ip: String,
+    pub port: u16,
+    /// Whether the official client's own server choice considers it (it only picks active ones).
+    pub active: bool,
+    /// The number the official client weights its own pick by. Compared with in-game totals it
+    /// behaves like spare room (higher means emptier); it is not a live player count.
+    pub room: u16,
+}
+
+/// The live server list, as the official client sees it.
+pub async fn live_servers() -> anyhow::Result<Vec<Server>> {
+    let protocol = bootstrap().await.unwrap_or_default();
+    let list = http_get(&protocol.server_list_path).await.context("fetching the server list")?;
+    Ok(decode_server_list(&list))
 }
 
 /// Connect to the game, play until the snake dies or the connection drops, then reconnect, forever.
@@ -130,10 +143,8 @@ async fn play_once(
 
 /// Pick the forced server if given, otherwise an active one from the live list.
 async fn choose_server(join: &Join, protocol: &Protocol) -> anyhow::Result<Server> {
-    if let Some(forced) = &join.server {
-        let (ip, port) = forced.rsplit_once(':').context("--server wants ip:port")?;
-        let port = port.parse().context("--server port is not a number")?;
-        return Ok(Server { ip: ip.to_owned(), port, active: true });
+    if let Some(forced) = join.server {
+        return Ok(Server { ip: forced.ip().to_string(), port: forced.port(), active: true, room: 0 });
     }
     let list = http_get(&protocol.server_list_path).await.context("fetching the server list")?;
     let servers = decode_server_list(&list);
@@ -160,7 +171,11 @@ async fn play(
     let (mut to_server, mut from_server) = socket.split();
 
     shared.world().start_new_connection();
-    shared.links().browser_connected = true;
+    {
+        let mut links = shared.links();
+        links.browser_connected = true;
+        links.game_server = format!("{}:{}", server.ip, server.port).parse().ok();
+    }
     for packet in SETUP_PACKETS {
         to_server.send(Message::binary(packet.to_vec())).await?;
     }
@@ -423,7 +438,8 @@ fn group_servers(decoded: &[u8]) -> Vec<Server> {
         let active = entry[0] <= 26;
         let ip = format!("{}.{}.{}.{}", entry[1], entry[2], entry[3], entry[4]);
         let port = u16::from(entry[21]) << 8 | u16::from(entry[22]);
-        servers.push(Server { ip, port, active });
+        let room = u16::from(entry[23]) << 8 | u16::from(entry[24]);
+        servers.push(Server { ip, port, active, room });
     }
     servers
 }
@@ -514,7 +530,7 @@ mod tests {
         entry.push(5); // cluster
         entry.extend_from_slice(&[0, 9]); // server id
         let servers = decode_server_list(&encode(&entry));
-        assert_eq!(servers, vec![Server { ip: "203.0.113.7".to_owned(), port: 444, active: true }]);
+        assert_eq!(servers, vec![Server { ip: "203.0.113.7".to_owned(), port: 444, active: true, room: 50 }]);
     }
 
     #[test]

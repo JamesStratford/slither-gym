@@ -24,6 +24,8 @@ use tokio_tungstenite::tungstenite::Message;
 
 /// Where the injected userscript expects the relay, so a custom `--relay` is rewritten to match.
 const DEFAULT_RELAY_IN_SCRIPT: &str = "ws://127.0.0.1:10044";
+/// The userscript's "let the game pick" server setting, replaced when `--server` is given.
+const NO_FORCED_SERVER_IN_SCRIPT: &str = "const FORCED_SERVER = null;";
 /// The game's own page, opened directly rather than through slither.io. slither.io answers HTTPS by
 /// redirecting back to plain HTTP (the game needs insecure `ws://` sockets), and Chrome keeps
 /// re-upgrading it to HTTPS because slither.io's DNS advertises HTTPS; after a few rounds it gives up
@@ -54,6 +56,8 @@ pub struct Options {
     pub nick: String,
     /// The relay this client serves, which the injected script connects back to.
     pub relay: SocketAddr,
+    /// The game server to join every time; `None` lets the game pick.
+    pub server: Option<SocketAddr>,
 }
 
 /// Process ids of the browsers this client has launched and not yet closed.
@@ -126,13 +130,17 @@ async fn drive(options: &Options, data_dir: &PathBuf, child: &mut Child) -> anyh
     let session = Some(session.as_str());
 
     call(&mut devtools, 3, "Page.enable", json!({}), session).await?;
-    let script = relay_script(options.relay);
+    let script = relay_script(options.relay, options.server);
     call(&mut devtools, 4, "Page.addScriptToEvaluateOnNewDocument", json!({ "source": script }), session).await?;
     let navigated = call(&mut devtools, 5, "Page.navigate", json!({ "url": SLITHER_URL }), session).await?;
     if let Some(error) = navigated["errorText"].as_str() {
         bail!("Chrome could not open {SLITHER_URL} ({error})");
     }
-    eprintln!("browser: opened {SLITHER_URL} and injected the relay ({})", if options.headless { "headless" } else { "windowed" });
+    let server = options.server.map_or_else(|| "the game's choice of server".to_owned(), |server| format!("server {server}"));
+    eprintln!(
+        "browser: opened {SLITHER_URL} and injected the relay ({}), joining {server}",
+        if options.headless { "headless" } else { "windowed" }
+    );
 
     // The relay script only auto-plays after a first game; start that first game from here.
     press_play(&mut devtools, session, &options.nick).await?;
@@ -150,15 +158,17 @@ async fn drive(options: &Options, data_dir: &PathBuf, child: &mut Child) -> anyh
     }
 }
 
-/// Wait for slither's menu to be ready, set the name, and click Play once. After this first game
-/// the injected relay script presses Play itself on each death.
+/// Wait for slither's menu and the injected relay to be ready, set the name, and press Play once
+/// through the relay (so `--server` applies to the first game too). After this first game the
+/// relay script presses Play itself on each death.
 async fn press_play(devtools: &mut DevTools, session: Option<&str>, nick: &str) -> anyhow::Result<()> {
     let name = nick.replace('\\', "\\\\").replace('"', "\\\"");
     let expression = format!(
         r#"(function(){{
             if (typeof redraw !== 'function' || !window.play_btn || !play_btn.elem) return false;
+            if (typeof window.slitherRelayPressPlay !== 'function') return false;
             nick.value = "{name}";
-            play_btn.elem.onclick();
+            slitherRelayPressPlay();
             return want_play === true;
         }})()"#
     );
@@ -179,10 +189,18 @@ async fn press_play(devtools: &mut DevTools, session: Option<&str>, nick: &str) 
     bail!("slither's menu never became ready to press Play")
 }
 
-/// The relay userscript, with its relay URL rewritten when `--relay` is not the default.
-fn relay_script(relay: SocketAddr) -> String {
+/// The relay userscript, with its relay URL rewritten when `--relay` is not the default and the
+/// server to join filled in from `--server`.
+fn relay_script(relay: SocketAddr, server: Option<SocketAddr>) -> String {
     const SCRIPT: &str = include_str!("../userscript/relay.user.js");
-    SCRIPT.replace(DEFAULT_RELAY_IN_SCRIPT, &format!("ws://{relay}"))
+    let script = SCRIPT.replace(DEFAULT_RELAY_IN_SCRIPT, &format!("ws://{relay}"));
+    let Some(server) = server else { return script };
+    // The game builds its socket URL as "ws://" + ip + ":" + port, so an IPv6 address needs brackets.
+    let ip = match server {
+        SocketAddr::V4(v4) => v4.ip().to_string(),
+        SocketAddr::V6(v6) => format!("[{}]", v6.ip()),
+    };
+    script.replace(NO_FORCED_SERVER_IN_SCRIPT, &format!("const FORCED_SERVER = {{ ip: '{ip}', port: {} }};", server.port()))
 }
 
 fn spawn_chrome(binary: &PathBuf, data_dir: &PathBuf, options: &Options) -> anyhow::Result<Child> {
@@ -308,15 +326,33 @@ mod tests {
 
     #[test]
     fn injected_script_is_the_userscript_with_the_relay_rewritten() {
-        let script = relay_script("127.0.0.1:20055".parse().unwrap());
+        let script = relay_script("127.0.0.1:20055".parse().unwrap(), None);
         assert!(script.contains("ws://127.0.0.1:20055"));
         assert!(!script.contains(DEFAULT_RELAY_IN_SCRIPT));
         assert!(script.contains("slither-relay")); // the userscript body came through
     }
 
     #[test]
-    fn default_relay_leaves_the_userscript_unchanged() {
-        let script = relay_script("127.0.0.1:10044".parse().unwrap());
-        assert!(script.contains(DEFAULT_RELAY_IN_SCRIPT));
+    fn default_relay_and_no_server_leave_the_userscript_unchanged() {
+        let script = relay_script("127.0.0.1:10044".parse().unwrap(), None);
+        assert_eq!(script, include_str!("../userscript/relay.user.js"));
+    }
+
+    #[test]
+    fn the_userscript_has_exactly_one_server_setting_to_fill_in() {
+        assert_eq!(include_str!("../userscript/relay.user.js").matches(NO_FORCED_SERVER_IN_SCRIPT).count(), 1);
+    }
+
+    #[test]
+    fn server_is_written_into_the_script() {
+        let script = relay_script("127.0.0.1:10044".parse().unwrap(), Some("15.204.212.200:444".parse().unwrap()));
+        assert!(script.contains("const FORCED_SERVER = { ip: '15.204.212.200', port: 444 };"));
+        assert!(!script.contains(NO_FORCED_SERVER_IN_SCRIPT));
+    }
+
+    #[test]
+    fn ipv6_server_is_bracketed_for_the_game_socket_url() {
+        let script = relay_script("127.0.0.1:10044".parse().unwrap(), Some("[2001:db8::1]:444".parse().unwrap()));
+        assert!(script.contains("const FORCED_SERVER = { ip: '[2001:db8::1]', port: 444 };"));
     }
 }

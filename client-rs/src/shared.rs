@@ -1,3 +1,4 @@
+use std::net::SocketAddr;
 use std::sync::{Mutex, MutexGuard};
 
 use crate::world::World;
@@ -15,6 +16,8 @@ pub struct LinkStatus {
     pub browser_connected: bool,
     pub policy_connected: bool,
     pub policy_round_trip_ms: Option<f32>,
+    /// The game server this client is on, or was on most recently.
+    pub game_server: Option<SocketAddr>,
 }
 
 /// State the network tasks write and the renderer or status printer reads.
