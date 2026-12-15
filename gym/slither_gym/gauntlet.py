@@ -55,6 +55,9 @@ class GauntletSettings:
     worlds: int = 32
     minutes: float = 10.0  # of game time per match
     solo_snakes: int = 4  # per world, for each checkpoint's solo match
+    # Each checkpoint's snakes play in teams of this many (1 for solo), with team inputs and
+    # rewards as in training; slots per checkpoint round down to whole teams.
+    team_size: int = 1
     seed: int = 1
     deterministic: bool = False  # sampled actions are what training optimises
     compile: bool = False
@@ -68,6 +71,7 @@ class ContestantResult:
     kills_per_minute: float
     prey_score_per_minute: float  # total score of the snakes it killed: what a predator maximises
     deaths_per_minute: float
+    friendly_kills_per_minute: float  # teammates killed: 0 means a team that never trips itself up
     elo: float
 
 
@@ -89,14 +93,14 @@ def play_match(contestants: list[Contestant], snakes_each: int, settings: Gauntl
     ]
     periods = [_decision_period(contestant, env.config.substeps_per_decision) for contestant in contestants]
     slots = torch.arange(len(contestants) * snakes_each, device=device).view(len(contestants), snakes_each)
-    tally = _Tally(len(contestants), snakes_each, env.config.snakes_per_world, device)
+    tally = _Tally(len(contestants), snakes_each, env.config.snakes_per_world, device, env.team_of_slot)
     chosen: list[torch.Tensor] = [torch.empty(0)] * len(contestants)
     memories = [contestant.policy.initial_memory(settings.worlds * snakes_each, device) for contestant in contestants]
 
     env.reset()
     with torch.no_grad():
         for step in range(math.ceil(settings.minutes * 60.0 / tick_seconds)):
-            snapshot = env.arena.snapshot()
+            snapshot = env.snapshot()
             deciding = [step % period == 0 for period in periods]
             for index, (contestant, encoder, contestant_slots) in enumerate(zip(contestants, encoders, slots)):
                 if deciding[index]:
@@ -128,16 +132,23 @@ def run_gauntlet(contestants: list[Contestant], settings: GauntletSettings, devi
     if solo:
         report["solo"] = []
         for contestant in contestants:
-            result = play_match([contestant], settings.solo_snakes, settings, device)
+            result = play_match([contestant], _whole_teams(settings.solo_snakes, settings.team_size), settings, device)
             report["solo"].append(asdict(result.contestants[0]))
             print_results(f"solo: {contestant.name}", result.contestants)
     if league and len(contestants) > 1:
-        if len(contestants) > MAX_LEAGUE_SNAKES:
-            raise ValueError(f"the league fits at most {MAX_LEAGUE_SNAKES} checkpoints")
-        result = play_match(contestants, MAX_LEAGUE_SNAKES // len(contestants), settings, device)
+        snakes_each = _whole_teams(MAX_LEAGUE_SNAKES // len(contestants), settings.team_size)
+        if snakes_each > MAX_LEAGUE_SNAKES // len(contestants):
+            raise ValueError(f"the league fits at most {MAX_LEAGUE_SNAKES // settings.team_size} teams of "
+                             f"{settings.team_size}")
+        result = play_match(contestants, snakes_each, settings, device)
         report["league"] = asdict(result)
         print_results("league", sorted(result.contestants, key=lambda entry: -entry.elo))
     return report
+
+
+def _whole_teams(snakes: int, team_size: int) -> int:
+    """`snakes` rounded down to whole teams, but at least one team."""
+    return max(team_size, snakes // team_size * team_size)
 
 
 def bradley_terry_elo(wins: torch.Tensor, anchor: int, prior: float = 0.5, iterations: int = 500) -> list[float]:
@@ -161,17 +172,20 @@ def print_results(title: str, results: list[ContestantResult]) -> None:
     width = max(len(result.name) for result in results)
     print(f"\n{title}")
     print(f"  {'checkpoint':<{width}}  {'score held':>10}  {'at death':>9}  {'kills/min':>9}  {'prey/min':>8}  "
-          f"{'deaths/min':>10}  {'elo':>6}")
+          f"{'deaths/min':>10}  {'team kills/min':>14}  {'elo':>6}")
     for result in results:
         print(f"  {result.name:<{width}}  {result.score_held:10.0f}  {result.score_at_death:9.0f}  "
               f"{result.kills_per_minute:9.2f}  {result.prey_score_per_minute:8.0f}  {result.deaths_per_minute:10.2f}  "
+              f"{result.friendly_kills_per_minute:14.2f}  "
               f"{result.elo:6.0f}", flush=True)
 
 
 class _Tally:
     """Per-team sums on the GPU. Teams are the contestants in order, then the bots."""
 
-    def __init__(self, contestants: int, snakes_each: int, snakes_per_world: int, device: torch.device):
+    def __init__(self, contestants: int, snakes_each: int, snakes_per_world: int, device: torch.device,
+                 game_teams: torch.Tensor):
+        self.game_teams = game_teams  # (B, S) teams inside the game, which split contestants further
         self.teams = contestants + 1
         self.bots = contestants
         self.team_of_slot = torch.full((snakes_per_world,), self.bots, device=device)
@@ -181,6 +195,7 @@ class _Tally:
         zeros = lambda: torch.zeros(self.teams, device=device)
         self.snake_steps, self.score_sum = zeros(), zeros()
         self.deaths, self.score_at_death_sum, self.prey_score = zeros(), zeros(), zeros()
+        self.friendly_kills = zeros()
         self.kills = torch.zeros(self.teams, self.teams, device=device)
 
     def record_scores(self, score: torch.Tensor, alive: torch.Tensor) -> None:
@@ -197,6 +212,9 @@ class _Tally:
         self.kills += torch.bincount(pair.flatten(), killed.flatten(), self.teams**2).view(self.teams, self.teams)
         prey = (events.score_at_death * killed).flatten()
         self.prey_score += torch.bincount(killer_team.flatten(), prey, self.teams)
+        same_game_team = self.game_teams.gather(1, events.killed_by.clamp_min(0)) == self.game_teams
+        friendly = (killed.bool() & same_game_team).float()
+        self.friendly_kills += torch.bincount(killer_team.flatten(), friendly.flatten(), self.teams)
 
     def _per_team(self, values: torch.Tensor) -> torch.Tensor:
         team = self.team_of_slot.expand_as(values)
@@ -210,9 +228,10 @@ class _Tally:
         score_held = (self.score_sum / snake_steps).tolist()
         score_at_death = (self.score_at_death_sum / self.deaths.clamp_min(1.0)).tolist()
         kills, prey, deaths = per_minute(self.kills.sum(1)), per_minute(self.prey_score), per_minute(self.deaths)
+        friendly = per_minute(self.friendly_kills)
         contestants = [
             ContestantResult(name, score_held[team], score_at_death[team], kills[team], prey[team], deaths[team],
-                             elo[team])
+                             friendly[team], elo[team])
             for team, name in enumerate(names)
         ]
         return MatchResult(contestants, self.kills.tolist())
@@ -238,7 +257,8 @@ def _match_config(policy_snakes: int, settings: GauntletSettings) -> TrainConfig
     config = TrainConfig()
     # No action delay: the yardstick stays the same as for checkpoints trained before it existed.
     arena = replace(config.arena, num_worlds=settings.worlds, learner_snakes_per_world=policy_snakes,
-                    opponent_snakes_per_world=0, action_delay_max=0)
+                    opponent_snakes_per_world=0, action_delay_max=0, team_size=settings.team_size,
+                    team_world_share=1.0)
     return replace(config, arena=arena)
 
 
@@ -265,6 +285,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--every", type=int, default=0, help="with --run: only updates that are multiples of this")
     parser.add_argument("--worlds", type=int, default=GauntletSettings.worlds)
     parser.add_argument("--minutes", type=float, default=GauntletSettings.minutes, help="game time per match")
+    parser.add_argument("--team-size", type=int, default=GauntletSettings.team_size,
+                        help="each checkpoint plays in teams of this many")
     parser.add_argument("--seed", type=int, default=GauntletSettings.seed)
     parser.add_argument("--deterministic", action="store_true", help="take the most likely action")
     parser.add_argument("--compile", action="store_true", help="compile the simulator (faster for long matches)")
@@ -278,7 +300,7 @@ def main(argv: list[str] | None = None) -> None:
     if not paths:
         parser.error("give checkpoint paths and/or --run")
     device = torch.device(args.device)
-    settings = GauntletSettings(worlds=args.worlds, minutes=args.minutes, seed=args.seed,
+    settings = GauntletSettings(worlds=args.worlds, minutes=args.minutes, seed=args.seed, team_size=args.team_size,
                                 deterministic=args.deterministic, compile=args.compile)
     contestants = [Contestant.load(path, device) for path in paths]
     report = run_gauntlet(contestants, settings, device, solo=not args.no_solo, league=not args.no_league)

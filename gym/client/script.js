@@ -6,7 +6,7 @@
 // @match        http://slither.io/*
 // @run-at       document-end
 // @grant        unsafeWindow
-// @version      0.7.0
+// @version      0.8.0
 // ==/UserScript==
 
 // Payload format is documented in gym/slither_gym/bridge.py. Field names below (slither,
@@ -27,6 +27,7 @@ const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 let socket = null;
 let awaitingReply = false;
 let decisionMs = DEFAULT_DECISION_MS;
+let teamServer = null;  // with the bridge's --team: the server every tab should play on
 let lastSentAt = 0;
 let targetAngle = null;
 let boost = false;
@@ -34,21 +35,43 @@ let constantsSent = false;
 
 const connectBridge = () => {
     socket = new WebSocket(BRIDGE_URL);
-    socket.addEventListener('open', () => console.log('[slither-gym] bridge connected'));
+    socket.addEventListener('open', () => {
+        console.log('[slither-gym] bridge connected');
+        socket.send(JSON.stringify({ type: 'hello' }));
+    });
     socket.addEventListener('message', (event) => {
         const data = JSON.parse(event.data);
         if (data.type === 'action') {
             targetAngle = data.payload.angle;
             boost = data.payload.boost === 1;
             if (data.payload.decision_ms) decisionMs = data.payload.decision_ms;
+            if (data.payload.team_server) joinTeamServer(data.payload.team_server);
+            awaitingReply = false;
         }
-        awaitingReply = false;
+        if (data.type === 'join') joinTeamServer(data.payload);
     });
     socket.addEventListener('close', () => {
         console.log('[slither-gym] bridge disconnected, retrying');
         awaitingReply = false;
         setTimeout(connectBridge, 2000);
     });
+};
+
+// The client connects to a forced server on its next Play; until then this tab stays where it is.
+const joinTeamServer = (server) => {
+    if (teamServer && teamServer.ip === server.ip && teamServer.po === server.po) return;
+    teamServer = server;
+    console.log(`[slither-gym] team plays on ${server.ip}:${server.po}; joining on the next game`);
+    forceTeamServer();
+};
+
+const forceTeamServer = () => {
+    if (teamServer && typeof pageWindow.forceOnce === 'function') pageWindow.forceOnce(teamServer.ip, teamServer.po);
+};
+
+const currentServer = () => {
+    const server = pageWindow.bso;
+    return server && server.ip ? { ip: server.ip, po: server.po } : null;
 };
 
 const distanceSquared = (x1, y1, x2, y2) => (x1 - x2) ** 2 + (y1 - y2) ** 2;
@@ -70,7 +93,7 @@ const bodyPoints = (snake) => {
 };
 
 const describeSnake = (snake) => ({
-    x: snake.xx, y: snake.yy, ang: snake.ang, sc: snake.sc, sp: snake.sp,
+    id: snake.id, x: snake.xx, y: snake.yy, ang: snake.ang, sc: snake.sc, sp: snake.sp,
     score: scoreOf(snake), parts: bodyPoints(snake),
 });
 
@@ -123,6 +146,7 @@ const sendState = () => {
             me: describeSnake(slither),
             snakes: visibleSnakes(slither),
             foods: visibleFoods(slither),
+            server: currentServer(),
         },
     }));
 };
@@ -153,6 +177,7 @@ const pressPlayOnceBackAtMenu = () => {
     if (menuSince === null) menuSince = Date.now();
     if (Date.now() - menuSince < MENU_PAUSE_MS) return;
     menuSince = null;
+    forceTeamServer();  // the client clears a forced server once it has connected
     pageWindow.play_btn.elem.onclick();
     // The click is ignored while the button is disabled; then the next pause tries again.
     if (pageWindow.want_play) playPressedAt = Date.now();

@@ -6,22 +6,32 @@ The userscript sends the visible world each tick. It is converted into the same 
 the simulator produces, so the policy sees identical observations, and the reply is a
 target heading plus boost flag.
 
+Client -> server  {"type": "hello"}  (on connecting)
 Client -> server  {"type": "state", "payload": {
     "arena": {"x": cx, "y": cy, "radius": r},
-    "me":     {"x", "y", "ang", "sc", "sp", "score", "parts": [x0, y0, x1, y1, ...]},
+    "me":     {"id", "x", "y", "ang", "sc", "sp", "score", "parts": [x0, y0, x1, y1, ...]},
     "snakes": [ same shape as "me" ],
-    "foods":  [x0, y0, radius0, x1, y1, radius1, ...]}}
+    "foods":  [x0, y0, radius0, x1, y1, radius1, ...],
+    "server": {"ip", "po"} | null}}
 Client -> server  {"type": "constants", "payload": {"nsp1", "nsp2", "nsp3", "mamu", "spangdv",
     "cst", "default_msl", "mscps", "grd", "flux_grd", "protocol_version"}}  (once per join)
-Server -> client  {"type": "action", "payload": {"angle": radians, "boost": 0 | 1}}
+Server -> client  {"type": "action", "payload": {"angle": radians, "boost": 0 | 1, "decision_ms",
+    "team_server": {"ip", "po"} (with --team, when this tab is elsewhere)}}
+Server -> client  {"type": "join", "payload": {"ip", "po"}}  (with --team, in reply to hello)
 
 Body parts are listed newest (nearest the head) first.
+
+With --team, every tab connected to the bridge plays on one team: each decision marks the
+other tabs' snakes as teammates, adding the ones out of view from their own reports, so the
+policy sees its team the way it trained to. Tabs on another server are sent the team's
+server (the longest-connected tab's) to join on their next game.
 """
 
 import argparse
 import asyncio
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -31,6 +41,7 @@ from slither_gym import mechanics
 from slither_gym.checkpoint import load_policy
 from slither_gym.config import GameConstants
 from slither_gym.env import TURN_OFFSETS, previous_action_features, straight_actions
+from slither_gym.network import Memory
 from slither_gym.observation import ObservationEncoder
 from slither_gym.sim import Snapshot
 
@@ -38,6 +49,7 @@ MAX_SNAKES = 48
 MAX_FOODS = 4096  # visible food is padded or cut to this, nearest first
 TIMING_REPORT_EVERY = 300  # decisions, about 20 s of play
 NEW_LIFE_PAUSE_S = 1.0  # longer than any gap between decisions while alive
+TEAMMATE_STALE_S = 2.0  # a tab that hasn't reported for this long is dead, at the menu or gone
 
 # The client only sees a food's radius; its score value is decided by the server. The
 # simulator treats value as proportional to area. NOT YET CALIBRATED against the live game.
@@ -83,14 +95,21 @@ class GameAction:
 
 
 def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConstants,
-                          device: torch.device) -> Snapshot:
+                          device: torch.device, teammates: Sequence[dict] = ()) -> Snapshot:
     """Build a one-world Snapshot from the userscript payload; slot 0 is the player.
 
-    Snakes are padded to MAX_SNAKES and food to MAX_FOODS, so every snapshot has the same shapes.
+    `teammates` are the other tabs' own reports of their snakes. They take the slots after the
+    player, on its team, whether this tab sees them or not. Snakes are padded to MAX_SNAKES
+    and food to MAX_FOODS, so every snapshot has the same shapes.
     """
     arena = payload["arena"]
     center = torch.tensor([arena["x"], arena["y"]], dtype=torch.float32)
-    snakes = [payload["me"], *_nearest_snakes(payload["me"], payload["snakes"])]
+    me = payload["me"]
+    teammate_ids = {teammate["id"] for teammate in teammates}
+    in_view = {snake.get("id"): snake for snake in payload["snakes"] if snake.get("id") in teammate_ids}
+    team = [in_view.get(teammate["id"], teammate) for teammate in teammates][: MAX_SNAKES - 1]
+    rivals = [snake for snake in payload["snakes"] if snake.get("id") not in teammate_ids]
+    snakes = [me, *team, *_nearest_snakes(me, rivals, MAX_SNAKES - 1 - len(team))]
     count = len(snakes)
 
     head_xy = torch.zeros(MAX_SNAKES, 2)
@@ -131,7 +150,15 @@ def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConst
         food_value=to_world(food_value_from_radius(food_radius) * food_alive),
         food_alive=to_world(food_alive),
         arena_radius=torch.tensor([float(arena["radius"])], device=device),
+        team=to_world(_team_ids(len(team))),
     )
+
+
+def _team_ids(teammates: int) -> torch.Tensor:
+    """Slot 0 and the `teammates` after it share team 0; every other slot is its own team."""
+    team = torch.arange(MAX_SNAKES)
+    team[: 1 + teammates] = 0
+    return team
 
 
 def _nearest_foods(me: dict, foods: torch.Tensor) -> torch.Tensor:
@@ -151,9 +178,9 @@ WARM_UP_PAYLOAD = {
 }
 
 
-def _nearest_snakes(me: dict, snakes: list[dict]) -> list[dict]:
+def _nearest_snakes(me: dict, snakes: list[dict], limit: int) -> list[dict]:
     distance = lambda snake: (snake["x"] - me["x"]) ** 2 + (snake["y"] - me["y"]) ** 2
-    return sorted(snakes, key=distance)[: MAX_SNAKES - 1]
+    return sorted(snakes, key=distance)[:limit]
 
 
 class PolicyController:
@@ -165,15 +192,19 @@ class PolicyController:
         self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score, compile=compile)
         self._act = torch.compile(self.policy.act) if compile else self.policy.act
         self.player_slot = torch.tensor([0], device=device)
-        self.last_decision_at = float("-inf")
         self.decision_times_ms: list[float] = []
-        self.start_new_life()
         if compile:
             self._warm_up()
 
-    def start_new_life(self) -> None:
-        self.memory = self.policy.initial_memory(1, self.device)
-        self.previous_action = straight_actions(1, device=self.device)
+    def new_tab(self) -> "Tab":
+        """Per-tab state: what one snake remembers between decisions."""
+        tab = Tab(memory=None, previous_action=straight_actions(1, device=self.device))
+        self.start_new_life(tab)
+        return tab
+
+    def start_new_life(self, tab: "Tab") -> None:
+        tab.memory = self.policy.initial_memory(1, self.device)
+        tab.previous_action = straight_actions(1, device=self.device)
 
     @property
     def decision_ms(self) -> float:
@@ -190,23 +221,23 @@ class PolicyController:
                 print(f"    {line}", flush=True)
 
     @torch.inference_mode()
-    def decide(self, payload: dict) -> GameAction:
+    def decide(self, payload: dict, tab: "Tab", teammates: Sequence[dict] = ()) -> GameAction:
         started = time.perf_counter()
         # The userscript stops sending while dead, so a long pause means a new life (or a new game).
         now = time.monotonic()
-        if now - self.last_decision_at > NEW_LIFE_PAUSE_S:
-            self.start_new_life()
-        self.last_decision_at = now
+        if now - tab.last_decision_at > NEW_LIFE_PAUSE_S:
+            self.start_new_life(tab)
+        tab.last_decision_at = now
 
         constants = self.config.game
-        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device)
+        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device, teammates)
         grid, scalars = self.encoder.encode(snapshot, self.player_slot)
         if self.config.observation.previous_action:
-            scalars = torch.cat((scalars[:, 0], previous_action_features(self.previous_action)), dim=-1)
+            scalars = torch.cat((scalars[:, 0], previous_action_features(tab.previous_action)), dim=-1)
         else:
             scalars = scalars[:, 0]
-        actions, _, _, self.memory = self._act(grid[:, 0], scalars, self.memory, deterministic=self.deterministic)
-        self.previous_action = actions
+        actions, _, _, tab.memory = self._act(grid[:, 0], scalars, tab.memory, deterministic=self.deterministic)
+        tab.previous_action = actions
         turn, boost = actions[0].tolist()
         self._record_decision_time(started)
         return GameAction(angle=float(payload["me"]["ang"]) + TURN_OFFSETS[turn], boost=bool(boost))
@@ -222,34 +253,98 @@ class PolicyController:
     def _warm_up(self) -> None:
         """Compile before the first real decision, which would otherwise take seconds."""
         started = time.perf_counter()
+        tab = self.new_tab()
         for _ in range(3):
-            self.decide(WARM_UP_PAYLOAD)
-        self.last_decision_at = float("-inf")
+            self.decide(WARM_UP_PAYLOAD, tab)
         self.decision_times_ms.clear()
         print(f"compiled in {time.perf_counter() - started:.0f} s", flush=True)
 
 
-async def serve(controller: PolicyController, host: str, port: int) -> None:
+@dataclass
+class Tab:
+    """One connected game tab: its snake's memory, and what it last reported."""
+
+    memory: Memory | None
+    previous_action: torch.Tensor
+    last_decision_at: float = float("-inf")
+    me: dict | None = None
+    server: dict | None = None
+    reported_at: float = float("-inf")
+
+
+class TeamRoom:
+    """The tabs connected to one bridge. With `teams`, they all play on one team."""
+
+    def __init__(self, teams: bool):
+        self.teams = teams
+        self.tabs: dict[object, Tab] = {}  # in connection order
+
+    def join(self, key: object, tab: Tab) -> None:
+        self.tabs[key] = tab
+
+    def leave(self, key: object) -> None:
+        self.tabs.pop(key, None)
+
+    def report(self, tab: Tab, payload: dict) -> None:
+        tab.me, tab.server, tab.reported_at = payload["me"], payload.get("server"), time.monotonic()
+
+    def teammates(self, tab: Tab) -> list[dict]:
+        """The other tabs' latest snakes, if they're playing on this tab's server."""
+        if not self.teams or tab.server is None:
+            return []
+        return [other.me for other in self._live_tabs() if other is not tab and other.server == tab.server]
+
+    def team_server(self) -> dict | None:
+        """Where the team plays: the longest-connected live tab's server."""
+        if not self.teams:
+            return None
+        return next((tab.server for tab in self._live_tabs() if tab.server), None)
+
+    def _live_tabs(self) -> list[Tab]:
+        now = time.monotonic()
+        return [tab for tab in self.tabs.values() if tab.me is not None and now - tab.reported_at < TEAMMATE_STALE_S]
+
+
+async def serve(controller: PolicyController, room: TeamRoom, host: str, port: int) -> None:
     async def handle(websocket):
-        print(f"client connected from {websocket.remote_address}", flush=True)
+        tab = controller.new_tab()
+        room.join(websocket, tab)
+        print(f"client connected from {websocket.remote_address} ({len(room.tabs)} connected)", flush=True)
         try:
             async for message in websocket:
-                data = json.loads(message)
-                if data.get("type") == "constants":
-                    controller.report_constants(data["payload"])
-                if data.get("type") != "state":
-                    continue
-                action = controller.decide(data["payload"])
-                reply = {"type": "action", "payload": {"angle": action.angle, "boost": int(action.boost),
-                                                       "decision_ms": controller.decision_ms}}
-                await websocket.send(json.dumps(reply))
+                reply = respond(controller, room, tab, json.loads(message))
+                if reply is not None:
+                    await websocket.send(json.dumps(reply))
         except websockets.exceptions.ConnectionClosed:
             pass
-        print("client disconnected", flush=True)
+        finally:
+            room.leave(websocket)
+        print(f"client disconnected ({len(room.tabs)} connected)", flush=True)
 
     async with websockets.serve(handle, host, port):
         print(f"bridge listening on ws://{host}:{port}", flush=True)
         await asyncio.Future()
+
+
+def respond(controller: PolicyController, room: TeamRoom, tab: Tab, message: dict) -> dict | None:
+    """The bridge's reply to one message from a tab, if it needs one."""
+    kind = message.get("type")
+    if kind == "constants":
+        controller.report_constants(message["payload"])
+        return None
+    if kind == "hello":
+        server = room.team_server()
+        return {"type": "join", "payload": server} if server else None
+    if kind != "state":
+        return None
+    payload = message["payload"]
+    room.report(tab, payload)
+    action = controller.decide(payload, tab, room.teammates(tab))
+    reply = {"angle": action.angle, "boost": int(action.boost), "decision_ms": controller.decision_ms}
+    server = room.team_server()
+    if server and tab.server != server:
+        reply["team_server"] = server
+    return {"type": "action", "payload": reply}
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -260,11 +355,12 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--port", type=int, default=10043)
     parser.add_argument("--deterministic", action="store_true", help="take the most likely action")
     parser.add_argument("--no-compile", action="store_true", help="skip compiling (compiling needs a GPU)")
+    parser.add_argument("--team", action="store_true", help="every connected tab plays on one team")
     args = parser.parse_args(argv)
     device = torch.device(args.device)
     controller = PolicyController(args.checkpoint, device, args.deterministic,
                                   compile=device.type == "cuda" and not args.no_compile)
-    asyncio.run(serve(controller, args.host, args.port))
+    asyncio.run(serve(controller, TeamRoom(teams=args.team), args.host, args.port))
 
 
 if __name__ == "__main__":
