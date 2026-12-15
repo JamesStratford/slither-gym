@@ -1,6 +1,7 @@
 mod browser;
 mod direct;
 mod policy;
+mod presence;
 mod protocol;
 mod relay;
 mod render;
@@ -53,6 +54,10 @@ struct Arguments {
     /// letting the game pick (see `--list-servers`).
     #[arg(long, requires = "game_connection")]
     server: Option<SocketAddr>,
+    /// With `--browser`, join the same game server as the running client with this process id
+    /// (each client prints its pid at startup), and keep following it when it moves.
+    #[arg(long, value_name = "PID", requires = "browser", conflicts_with_all = ["server", "direct"])]
+    join_on_pid: Option<u32>,
     /// Where the browser userscript connects (ignored with `--direct`).
     #[arg(long, default_value = "127.0.0.1:10044")]
     relay: SocketAddr,
@@ -70,29 +75,32 @@ fn main() -> anyhow::Result<()> {
     if arguments.list_servers {
         return print_server_list();
     }
+    let own_pid = std::process::id();
+    if arguments.join_on_pid == Some(own_pid) {
+        anyhow::bail!("--join-on-pid {own_pid} is this client's own process id");
+    }
+    eprintln!("client: pid {own_pid} (another client can join this one's server with --join-on-pid {own_pid})");
+
     let shared = Arc::new(Shared::default());
-    let (steering, steering_updates) = watch::channel(None::<Steering>);
-    let direct_join = arguments.direct.then(|| direct::Join {
-        nick: arguments.nick.clone(),
-        color: arguments.color.unwrap_or_else(random_color).min(8),
-        server: arguments.server,
-    });
-    let browser = arguments.browser.then(|| browser::Options {
-        chrome_path: arguments.chrome.clone(),
-        headless: !arguments.show_browser,
-        nick: arguments.nick.clone(),
+    let (steering, _) = watch::channel(None::<Steering>);
+    let connection = Connection {
         relay: arguments.relay,
-        server: arguments.server,
-    });
-    let network = run_network(
-        arguments.relay,
-        arguments.policy.clone(),
-        direct_join,
-        browser,
-        shared.clone(),
-        steering.clone(),
-        steering_updates,
-    );
+        policy: arguments.policy.clone(),
+        direct: arguments.direct.then(|| direct::Join {
+            nick: arguments.nick.clone(),
+            color: arguments.color.unwrap_or_else(random_color).min(8),
+            server: arguments.server,
+        }),
+        browser: arguments.browser.then(|| browser::Options {
+            chrome_path: arguments.chrome.clone(),
+            headless: !arguments.show_browser,
+            nick: arguments.nick.clone(),
+            relay: arguments.relay,
+            server: arguments.server,
+        }),
+        join_on_pid: arguments.join_on_pid,
+    };
+    let network = run_network(connection, shared.clone(), steering.clone());
 
     if arguments.headless {
         let runtime = tokio::runtime::Runtime::new()?;
@@ -107,15 +115,22 @@ fn main() -> anyhow::Result<()> {
         let runtime = tokio::runtime::Runtime::new().expect("starting the network runtime");
         if let Err(error) = runtime.block_on(network) {
             eprintln!("network stopped: {error:#}");
-            browser::close_launched();
+            shut_down();
             std::process::exit(1);
         }
     })?;
     macroquad::Window::from_config(render::window_config(), async move {
         render::run(shared, steering, control).await;
-        browser::close_launched();
+        shut_down();
     });
     Ok(())
+}
+
+/// Tidy up before the process exits: close the browsers `--browser` launched (the exit itself would
+/// leave them running) and withdraw this client's server from `--join-on-pid`.
+fn shut_down() {
+    browser::close_launched();
+    presence::remove_own();
 }
 
 /// Print slither's live servers, busiest first, so one can be picked for `--server`.
@@ -134,11 +149,10 @@ fn print_server_list() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// On Ctrl-C (or the console window closing, on Windows), close the browsers `--browser` launched
-/// before exiting; the exit itself would leave them running.
-async fn close_browsers_on_interrupt() {
+/// On Ctrl-C (or the console window closing, on Windows), tidy up and exit.
+async fn shut_down_on_interrupt() {
     wait_for_interrupt().await;
-    browser::close_launched();
+    shut_down();
     std::process::exit(130);
 }
 
@@ -167,26 +181,38 @@ async fn wait_for_interrupt() {
     ctrl_c.await;
 }
 
-async fn run_network(
-    relay_address: SocketAddr,
-    policy_url: Option<String>,
-    direct_join: Option<direct::Join>,
+/// How this client reaches the game: through the relay (fed by a browser it launches or one driven
+/// by hand), or directly; who steers; and whose server to follow.
+struct Connection {
+    relay: SocketAddr,
+    policy: Option<String>,
+    direct: Option<direct::Join>,
     browser: Option<browser::Options>,
-    shared: Arc<Shared>,
-    steering: watch::Sender<Option<Steering>>,
-    steering_updates: watch::Receiver<Option<Steering>>,
-) -> anyhow::Result<()> {
-    if let Some(url) = policy_url {
+    join_on_pid: Option<u32>,
+}
+
+async fn run_network(connection: Connection, shared: Arc<Shared>, steering: watch::Sender<Option<Steering>>) -> anyhow::Result<()> {
+    tokio::spawn(shut_down_on_interrupt());
+    tokio::spawn(presence::publish(shared.clone()));
+    let steering_updates = steering.subscribe();
+    if let Some(url) = connection.policy {
         tokio::spawn(policy::drive_from_bridge(url, shared.clone(), steering));
     }
-    if let Some(join) = direct_join {
+    if let Some(join) = connection.direct {
         return direct::run(join, shared, steering_updates).await;
     }
-    if let Some(options) = browser {
-        tokio::spawn(close_browsers_on_interrupt());
+    let (server_to_follow, server) = watch::channel(None);
+    if let Some(mut options) = connection.browser {
+        if let Some(pid) = connection.join_on_pid {
+            let initial = presence::wait_for(pid).await;
+            eprintln!("join-on-pid: joining client {pid}'s server {initial}");
+            options.server = Some(initial);
+            server_to_follow.send_replace(Some(initial));
+            tokio::spawn(presence::follow(pid, server_to_follow));
+        }
         tokio::spawn(browser::run(options));
     }
-    relay::serve_browser(relay_address, shared, steering_updates).await
+    relay::serve_browser(connection.relay, shared, relay::ToBrowser { steering: steering_updates, server }).await
 }
 
 /// A snake colour 0..=8, as the official client picks when the player has not chosen one.
@@ -208,9 +234,11 @@ async fn print_status(shared: Arc<Shared>, interval: Duration) {
             |me| format!("length {} ({} segments)", world.score_of(me), me.segment_count()),
         );
         let round_trip = links.policy_round_trip_ms.map_or_else(String::new, |ms| format!(" {ms:.0} ms"));
+        let server = links.game_server.map_or_else(|| "none yet".to_owned(), |server| server.to_string());
         println!(
-            "browser {} | policy {}{} | {:?} | {} | {} snakes, {} food | rank {}/{} | decode errors {}",
+            "browser {} | server {} | policy {}{} | {:?} | {} | {} snakes, {} food | rank {}/{} | decode errors {}",
             if links.browser_connected { "connected" } else { "waiting" },
+            server,
             if links.policy_connected { "connected" } else { "off" },
             round_trip,
             world.phase,

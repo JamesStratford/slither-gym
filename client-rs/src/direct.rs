@@ -171,7 +171,11 @@ async fn play(
     let (mut to_server, mut from_server) = socket.split();
 
     shared.world().start_new_connection();
-    shared.links().browser_connected = true;
+    {
+        let mut links = shared.links();
+        links.browser_connected = true;
+        links.game_server = format!("{}:{}", server.ip, server.port).parse().ok();
+    }
     for packet in SETUP_PACKETS {
         to_server.send(Message::binary(packet.to_vec())).await?;
     }

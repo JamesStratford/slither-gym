@@ -86,6 +86,23 @@ pick by, which behaves like spare capacity (higher is emptier) but is not a live
 machine appears on ports 443, 444 and 475; the game's own pick uses only the entries it marks active
 (mostly port 444), but the others accept a forced join too.
 
+### Joining another client's server
+
+Each client prints its process id at startup (`client: pid 1234 ...`). Another client can join the
+same server, and keep following it when it moves (a respawn without `--server` usually lands on a
+new server):
+
+```sh
+cargo run --release -- --headless --browser --policy ws://127.0.0.1:10043             # client A, prints its pid
+cargo run --release -- --headless --browser --relay 127.0.0.1:10045 --join-on-pid 1234  # client B follows A
+```
+
+Give each client on the machine its own `--relay` port (and its own bridge, if they are steered by
+different policies). Clients find each other through small files in the temp folder
+(`slither-client/<pid>.server`), refreshed every 2 s; the follower notices a move within a second
+or two and rejoins, about 6 s end to end, leaving its current game to do so. `--join-on-pid` works
+with `--browser` and cannot be combined with `--server`.
+
 The throwaway profile turns off two Chrome behaviours that would otherwise stop the game:
 
 - **HTTPS upgrades.** slither serves its game only over plain HTTP (it needs insecure `ws://`

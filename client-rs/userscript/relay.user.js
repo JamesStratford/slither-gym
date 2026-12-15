@@ -16,8 +16,10 @@
 // both steer.
 //
 // Relay -> client  binary: each message the game server sent
-//                  text:   {"type": "socket_opened"} when the page opens a new game connection
+//                  text:   {"type": "socket_opened", "server": socket URL} when the page opens a
+//                          new game connection
 // Client -> relay  {"type": "steer", "angle": radians, "boost": bool} | {"type": "release"}
+//                  | {"type": "join_server", "ip": ..., "port": ...} to move to another server
 
 const RELAY_URL = 'ws://127.0.0.1:10044';
 // The game server to join, as { ip: '1.2.3.4', port: 444 }; null lets the game pick one. The Rust
@@ -33,8 +35,26 @@ const pageWindow = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
 let relay = null;
 let tappedSocket = null;
 let steering = null; // {angle, boost} while the Rust client is steering
+let forcedServer = FORCED_SERVER; // the client may move it with a join_server command
 
 const relayOpen = () => relay && relay.readyState === WebSocket.OPEN;
+
+const reportSocketOpened = (socket) => {
+    relay.send(JSON.stringify({ type: 'socket_opened', server: socket.url }));
+};
+
+// Point Play at another server, and leave the current game if it is on a different one: the page
+// returns to the menu and is sent back in, to the new server.
+const joinServer = (ip, port) => {
+    forcedServer = { ip, port };
+    const target = `ws://${ip}:${port}/slither`;
+    const socket = pageWindow.ws;
+    if (socket && socket.readyState === WebSocket.OPEN && socket.url !== target) {
+        console.log('[slither-relay] moving to', target);
+        rejoinAfterMove = true; // press Play again even if no game has started here yet
+        socket.close();
+    }
+};
 
 const connectRelay = () => {
     relay = new WebSocket(RELAY_URL);
@@ -42,12 +62,13 @@ const connectRelay = () => {
     relay.addEventListener('open', () => {
         console.log('[slither-relay] connected to the Rust client');
         // Mid-game, the client missed this socket's opening; it resyncs from the next join.
-        if (tappedSocket) relay.send(JSON.stringify({ type: 'socket_opened' }));
+        if (tappedSocket) reportSocketOpened(tappedSocket);
     });
     relay.addEventListener('message', (event) => {
         const command = JSON.parse(event.data);
         if (command.type === 'steer') steering = { angle: command.angle, boost: command.boost };
         if (command.type === 'release') steering = null;
+        if (command.type === 'join_server') joinServer(command.ip, command.port);
     });
     relay.addEventListener('close', () => {
         steering = null;
@@ -58,7 +79,7 @@ const connectRelay = () => {
 const tapGameSocket = (socket) => {
     if (!socket || socket === tappedSocket) return;
     tappedSocket = socket;
-    if (relayOpen()) relay.send(JSON.stringify({ type: 'socket_opened' }));
+    if (relayOpen()) reportSocketOpened(socket);
     socket.addEventListener('message', (event) => {
         if (socket === tappedSocket && relayOpen()) relay.send(event.data);
     });
@@ -83,19 +104,21 @@ const steer = () => {
 };
 
 // After a death the page fades back to the menu; press Play the way a person would once it is
-// back, but only while the Rust client is steering and only after a first game.
+// back, but only while the Rust client is steering and only after a first game (or a move to
+// another server, which leaves the game on purpose).
 let hasPlayed = false;
+let rejoinAfterMove = false;
 let menuSince = null;
 let playPressedAt = null;
 
 const backAtMenu = () => pageWindow.dead_mtm === -1 && !pageWindow.want_play && !pageWindow.connecting;
 
-// Press Play, pointing the game at FORCED_SERVER first. The game's forceOnce lasts for a single
-// join, so it is renewed before every press.
+// Press Play, pointing the game at the forced server first. The game's forceOnce lasts for a
+// single join, so it is renewed before every press.
 const pressPlay = () => {
-    if (FORCED_SERVER) {
+    if (forcedServer) {
         if (typeof pageWindow.forceOnce === 'function') {
-            pageWindow.forceOnce(FORCED_SERVER.ip, FORCED_SERVER.port);
+            pageWindow.forceOnce(forcedServer.ip, forcedServer.port);
         } else {
             console.warn('[slither-relay] the game has no forceOnce; it will pick its own server');
         }
@@ -105,7 +128,7 @@ const pressPlay = () => {
 
 const pressPlayOnceBackAtMenu = () => {
     const joining = playPressedAt !== null && Date.now() - playPressedAt < JOIN_TIMEOUT_MS;
-    if (!hasPlayed || !relayOpen() || joining || !backAtMenu()) {
+    if (!(hasPlayed || rejoinAfterMove) || !relayOpen() || joining || !backAtMenu()) {
         menuSince = null;
         return;
     }
