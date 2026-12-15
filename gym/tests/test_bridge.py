@@ -95,11 +95,12 @@ def test_bridge_forgets_after_a_pause_between_lives(tmp_path, monkeypatch):
         return controller.policy.act(grid[:, 0], scalars, memory, deterministic=True)[3]
 
     first = memory_after_one_decision_from(None)
+    tab = controller.new_tab()
     for _ in range(3):
-        controller.decide(payload)
-    assert not torch.allclose(controller.memory[1], first[1])  # memory carries on within a life
-    controller.decide(payload)  # after a 4.8 s pause: a new life, starting from fresh memory
-    assert torch.allclose(controller.memory[1], first[1])
+        controller.decide(payload, tab)
+    assert not torch.allclose(tab.memory[1], first[1])  # memory carries on within a life
+    controller.decide(payload, tab)  # after a 4.8 s pause: a new life, starting from fresh memory
+    assert torch.allclose(tab.memory[1], first[1])
 
 
 
@@ -123,6 +124,56 @@ def test_bridge_feeds_back_its_previous_action(tmp_path):
     torch.save({"config": config_to_dict(config), "model": build_policy(config).state_dict()}, path)
     controller = PolicyController(str(path), torch.device("cpu"), deterministic=False)
     from slither_gym.bridge import WARM_UP_PAYLOAD
-    action = controller.decide(WARM_UP_PAYLOAD)
-    assert controller.previous_action.shape == (1, 2)
-    assert controller.previous_action[0, 1].item() == int(action.boost)
+    tab = controller.new_tab()
+    action = controller.decide(WARM_UP_PAYLOAD, tab)
+    assert tab.previous_action.shape == (1, 2)
+    assert tab.previous_action[0, 1].item() == int(action.boost)
+
+
+
+def snake_report(snake_id: int, x: float, y: float) -> dict:
+    return {"id": snake_id, "x": x, "y": y, "ang": 0.0, "sc": 1.0, "sp": 5.39, "score": 50.0,
+            "parts": [coordinate for index in range(1, 6) for coordinate in (x - 24.0 * index, y)]}
+
+
+def team_payload(me: dict, snakes: list[dict], server=("1.2.3.4", 444)) -> dict:
+    return {"arena": {"x": 0.0, "y": 0.0, "radius": 21600.0}, "me": me, "snakes": snakes, "foods": [],
+            "server": {"ip": server[0], "po": server[1]}}
+
+
+def test_teammates_are_marked_whether_in_view_or_reported_by_their_own_tab():
+    constants = GameConstants()
+    me, near_teammate, far_teammate = snake_report(1, 0.0, 0.0), snake_report(2, 300.0, 0.0), snake_report(3, 9000.0, 0.0)
+    rival = snake_report(4, 0.0, 300.0)
+    payload = team_payload(me, [rival, near_teammate])  # the far teammate isn't in this tab's view
+    snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, "cpu",
+                                     teammates=[near_teammate, far_teammate])
+    assert snapshot.team[0, :3].tolist() == [0, 0, 0] and snapshot.team[0, 3] != 0
+    assert snapshot.head_xy[0, 2].tolist() == [9000.0, 0.0]  # added from its own tab's report
+    assert snapshot.alive[0, :4].all() and not snapshot.alive[0, 4:].any()
+
+
+def test_team_room_matches_tabs_on_one_server_and_points_strays_at_it(tmp_path):
+    from slither_gym.bridge import TeamRoom, respond
+
+    config = TrainConfig(arena=small_arena_config())
+    path = tmp_path / "team.pt"
+    torch.save({"config": config_to_dict(config), "model": build_policy(config).state_dict()}, path)
+    controller = PolicyController(str(path), torch.device("cpu"), deterministic=True)
+    room = TeamRoom(teams=True)
+    first, second, stray = controller.new_tab(), controller.new_tab(), controller.new_tab()
+    for key, tab in (("first", first), ("second", second), ("stray", stray)):
+        room.join(key, tab)
+
+    respond(controller, room, first, {"type": "state", "payload": team_payload(snake_report(1, 0.0, 0.0), [])})
+    reply = respond(controller, room, second, {"type": "state", "payload": team_payload(snake_report(2, 500.0, 0.0), [])})
+    assert "team_server" not in reply["payload"]  # already on the team's server
+    assert [snake["id"] for snake in room.teammates(second)] == [1]
+
+    stray_state = team_payload(snake_report(3, 0.0, 0.0), [], server=("9.9.9.9", 444))
+    reply = respond(controller, room, stray, {"type": "state", "payload": stray_state})
+    assert reply["payload"]["team_server"] == {"ip": "1.2.3.4", "po": 444}  # told where to go
+    assert room.teammates(stray) == []  # positions from another server would be nonsense
+    assert respond(controller, room, controller.new_tab(), {"type": "hello"}) == {
+        "type": "join", "payload": {"ip": "1.2.3.4", "po": 444}}
+    assert TeamRoom(teams=False).teammates(first) == []

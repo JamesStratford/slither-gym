@@ -76,3 +76,14 @@ def test_checkpoints_from_before_the_fine_view_load_with_it_disabled():
     del saved["observation"]["fine_view_radius"]
     assert config_from_dict(saved).observation.fine_view_radius == 0.0
     assert config_from_dict(config_to_dict(TrainConfig())) == TrainConfig()
+
+
+def test_team_matches_report_friendly_kills_and_keep_teams_inside_one_checkpoint():
+    team_settings = replace(TINY, team_size=2)
+    report = run_gauntlet([contestant("a", 300.0), contestant("b", 300.0)], team_settings, torch.device("cpu"))
+    for entry in report["solo"] + report["league"]["contestants"]:
+        assert entry["friendly_kills_per_minute"] >= 0.0
+    from slither_gym.gauntlet import _match_config, _whole_teams
+    assert _whole_teams(4, 3) == 3 and _whole_teams(2, 3) == 3 and _whole_teams(6, 2) == 6
+    config = _match_config(4, team_settings)
+    assert config.arena.team_size == 2 and config.arena.team_world_share == 1.0

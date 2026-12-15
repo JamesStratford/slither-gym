@@ -85,8 +85,8 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   dying. Teammates' bodies don't count as a trap,
   and a trap closed by several teammates credits each of them with the whole team's share.
   Only `--arena.team_world_share` of the worlds (half by default) play in teams; the rest
-  play solo, so the policy stays as strong alone as with teammates. Not yet in the gauntlet
-  or the bridge.
+  play solo, so the policy stays as strong alone as with teammates. The gauntlet plays teams
+  with `--team-size N` and the bridge with `--team` (see below).
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from the league) and scripted bots. The league keeps recent snapshots (one per
   25 updates) and an archive across the whole run (one per 250); worlds are split into four
@@ -162,6 +162,12 @@ uv run slither-watch     # scripted bots only (TAB cycles snakes; bots are colou
 uv run slither-bridge --checkpoint runs/first/checkpoints/latest.pt
 # On a GPU it compiles first (about a minute), then decides in a few ms; it prints its
 # decision times every 300 decisions. --device cpu --no-compile runs it on the CPU (~7 ms).
+
+# A team: start the bridge with --team, then open the game in several tabs (userscript 0.8+).
+# Every tab's snake plays on one team. Tabs report their snake and server; the bridge marks
+# the others as teammates (adding ones out of view from their own reports) and points any tab
+# on another server at the team's, which it joins on its next game.
+uv run slither-bridge --checkpoint runs/first/checkpoints/latest.pt --team
 ```
 
 Useful TensorBoard curves: `episode/final_score`, `episode/length`, `death_cause/*`
@@ -176,6 +182,7 @@ they can fall while the policy improves. The gauntlet plays checkpoints under fi
 ```bash
 uv run slither-gauntlet --run runs/first --every 200            # a run's progress
 uv run slither-gauntlet runs/a/checkpoints/latest.pt runs/b/checkpoints/latest.pt --output ab.json
+uv run slither-gauntlet --run runs/first --every 1000 --team-size 3   # each checkpoint in teams of 3
 ```
 
 - **solo**: each checkpoint alone among scripted bots. The numbers are absolute, so they
