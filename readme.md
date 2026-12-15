@@ -81,8 +81,9 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   where up to two teammates are even out of view (`--observation.teammates`). A teammate's
   kill pays each other teammate within 1,000 units of the killer half of it (an assist) and
   others a tenth; a teammate within 1,200 units adds 0.1 to a potential-based cohesion reward,
-  paid on closing in and returned on drifting off; killing a teammate costs 2.0, more than
-  dying. Teammates' bodies don't count as a trap,
+  paid on closing in and returned on drifting off; a regroup pull worth up to 0.3 rewards
+  closing on the nearest teammate from anywhere in the arena (teammates' distance is read on a
+  log scale out to 40 view radii); killing a teammate costs 2.0, more than dying. Teammates' bodies don't count as a trap,
   and a trap closed by several teammates credits each of them with the whole team's share.
   Only `--arena.team_world_share` of the worlds (half by default) play in teams; the rest
   play solo, so the policy stays as strong alone as with teammates. The gauntlet plays teams
@@ -126,7 +127,8 @@ the start. Resuming a memoryless checkpoint adds the LSTM with a zero output lay
 policy starts out playing exactly as before.
 
 An auxiliary output (`--network.opponent_prediction`) learns to predict where every other
-snake's head will be a second ahead, as a 16×16 map of the coarse view. Targets come from the
+snake's head will be a second ahead, as a 16×16 map of the coarse view, drawn by a small
+upsampling decoder with cells holding a head weighted 10×. Targets come from the
 rollout itself, and the loss (`--ppo.prediction_coef`, 0.5) shapes the shared layers to model
 what opponents intend. Nothing acts on the prediction, and only training evaluates it.
 

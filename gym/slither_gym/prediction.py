@@ -19,6 +19,9 @@ from slither_gym.sim import Snapshot
 
 GRID = 16
 CELLS = GRID * GRID
+# About 1% of cells hold a head. Weighting those up keeps "nothing anywhere" from being a good
+# enough answer, which had left the prediction stuck at that baseline.
+HEAD_CELL_WEIGHT = 10.0
 
 
 @dataclass
@@ -74,7 +77,9 @@ def targets(log: FrameLog, horizon: int) -> tuple[torch.Tensor, torch.Tensor]:
 
 def prediction_loss(logits: torch.Tensor, target: torch.Tensor, has_target: torch.Tensor) -> torch.Tensor:
     """Mean binary cross-entropy per map cell, over the steps that have a target."""
-    per_cell = torch.nn.functional.binary_cross_entropy_with_logits(logits.float(), target, reduction="none")
+    per_cell = torch.nn.functional.binary_cross_entropy_with_logits(
+        logits.float(), target, reduction="none", pos_weight=torch.tensor(HEAD_CELL_WEIGHT, device=logits.device)
+    )
     per_step = per_cell.mean(-1)
     weight = has_target.float()
     return (per_step * weight).sum() / weight.sum().clamp_min(1.0)

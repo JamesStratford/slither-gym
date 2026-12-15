@@ -15,7 +15,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from slither_gym.checkpoint import (
-    adapt_policy_state, build_policy, config_from_dict, config_to_dict, expand_input_channels, input_widenings,
+    AUXILIARY_LAYERS, OBSOLETE_LAYERS, without_obsolete_layers, adapt_policy_state, build_policy, config_from_dict, config_to_dict, expand_input_channels, input_widenings,
 )
 from slither_gym.cli import add_config_arguments, apply_config_arguments
 from slither_gym.config import TrainConfig
@@ -237,7 +237,8 @@ class PPOTrainer:
     def load_checkpoint(self, path: Path) -> None:
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         saved = config_from_dict(checkpoint["config"])
-        self._index_optimizer_state_like_this_policy(checkpoint["optimizer"], saved)
+        self._index_optimizer_state_like_this_policy(checkpoint["optimizer"], list(checkpoint["model"]))
+        checkpoint["model"] = without_obsolete_layers(checkpoint["model"])
         if saved.observation != self.config.observation:
             self._adapt_to_wider_input(checkpoint, saved.observation)
         self._load_policy_weights(checkpoint["model"], grown=saved.network != self.config.network)
@@ -249,36 +250,39 @@ class PPOTrainer:
         if self.exploiter:
             self.exploiter.restore(path.parent / EXPLOITER_FILE, saved)
 
-    def _index_optimizer_state_like_this_policy(self, optimizer: dict, saved: TrainConfig) -> None:
-        """Re-key Adam's per-parameter state from the checkpoint's parameter order to this policy's.
+    def _index_optimizer_state_like_this_policy(self, optimizer: dict, saved_names: list[str]) -> None:
+        """Re-key Adam's per-parameter state from the checkpoint's parameter order (`saved_names`,
+        its weights' names in order) to this policy's.
 
         Optimizer state is indexed by position, and layers added to a grown network (residual
-        blocks, memory) shift the positions of the ones after them. Added layers start fresh.
+        blocks, memory) shift the positions of the ones after them. Added layers start fresh;
+        replaced ones (OBSOLETE_LAYERS) lose their state.
         """
-        saved_names = [name for name, _ in build_policy(saved).named_parameters()]
         names = [name for name, _ in self.policy.named_parameters()]
         if saved_names == names:
             return
-        dropped = set(saved_names) - set(names)
+        dropped = {name for name in saved_names if name not in names and not name.startswith(OBSOLETE_LAYERS)}
         if dropped:
             raise ValueError(f"this policy lacks layers the checkpoint has: {sorted(dropped)}")
-        optimizer["state"] = {names.index(saved_names[index]): state for index, state in optimizer["state"].items()}
+        optimizer["state"] = {names.index(saved_names[index]): state for index, state in optimizer["state"].items()
+                              if saved_names[index] in names}
         optimizer["param_groups"][0]["params"] = list(range(len(names)))
 
     def _load_policy_weights(self, state: dict, grown: bool) -> None:
-        """Load trained weights. A grown network keeps its fresh weights for the layers it added,
-        which start silent (zeroed residual refinements and memory output), so it plays as trained."""
-        if not grown:
-            self.policy.load_state_dict(state)
-            return
+        """Load trained weights. Layers the checkpoint lacks keep this policy's fresh weights: added
+        layers of a grown network start silent (zeroed residual refinements and memory output), so
+        it plays as trained, and replaced auxiliary layers start afresh."""
         fresh = self.policy.state_dict()
         unexpected = set(state) - set(fresh)
         if unexpected:
             raise RuntimeError(f"checkpoint has weights this policy lacks: {sorted(unexpected)}")
         added = sorted(set(fresh) - set(state))
+        if not grown and any(not key.startswith(AUXILIARY_LAYERS) for key in added):
+            raise RuntimeError(f"checkpoint lacks weights this policy has: {added}")
         self.policy.load_state_dict({**fresh, **state})
-        print(f"grew the network by {len(added)} tensors ({', '.join(sorted({key.rsplit('.', 2)[0] for key in added}))}), "
-              f"starting silent", flush=True)
+        if added:
+            print(f"added {len(added)} tensors ({', '.join(sorted({key.rsplit('.', 2)[0] for key in added}))}), "
+                  f"starting fresh", flush=True)
 
     def _load_league(self, path: Path, saved: TrainConfig) -> None:
         """Restore the run's league, grown to this policy's architecture like the checkpoint itself.
@@ -297,6 +301,7 @@ class PPOTrainer:
     def grown_weights(self, state: dict, saved: TrainConfig) -> dict:
         """Weights saved for `saved`'s architecture, adapted to this policy's: added inputs get zero
         weights and added layers start as a fresh policy's do (silent), so they act as they did."""
+        state = without_obsolete_layers(state)
         if saved.observation != self.config.observation:
             state = adapt_policy_state(state, saved.observation, self.config.observation)
         fresh = build_policy(self.config).state_dict()

@@ -25,6 +25,8 @@ const IDLE_POLL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct SnakeState {
+    /// The game's id for the snake: the bridge's `--team` mode recognises teammates by it.
+    pub id: u16,
     pub x: f32,
     pub y: f32,
     pub ang: f32,
@@ -49,6 +51,20 @@ pub struct GameState {
     pub snakes: Vec<SnakeState>,
     /// Flattened `[x0, y0, radius0, ...]`.
     pub foods: Vec<f32>,
+    /// The game server we're on: with `--team`, the bridge only pairs clients on the same one.
+    pub server: Option<ServerAddress>,
+}
+
+#[derive(Debug, Serialize, PartialEq, Clone)]
+pub struct ServerAddress {
+    pub ip: String,
+    pub po: u16,
+}
+
+impl From<std::net::SocketAddr> for ServerAddress {
+    fn from(address: std::net::SocketAddr) -> Self {
+        Self { ip: address.ip().to_string(), po: address.port() }
+    }
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -94,6 +110,7 @@ fn distance_squared(a: (f32, f32), b: (f32, f32)) -> f32 {
 fn describe_snake(world: &World, snake: &Snake, now: Instant) -> SnakeState {
     let (x, y) = snake.head_at(now, world.segment_spacing());
     SnakeState {
+        id: snake.id,
         x,
         y,
         ang: snake.angle,
@@ -132,6 +149,7 @@ pub fn game_state(world: &World, now: Instant) -> Option<GameState> {
         me: me_state,
         snakes,
         foods,
+        server: None,
     })
 }
 
@@ -192,7 +210,7 @@ async fn run_session(
             let now = Instant::now();
             (game_state(&world, now), server_constants(&world), world.joins)
         };
-        let Some(state) = state else {
+        let Some(mut state) = state else {
             if steering.borrow().is_some() {
                 steering.send_replace(None);
             }
@@ -205,6 +223,7 @@ async fn run_session(
             }
             constants_sent_for_join = Some(join);
         }
+        state.server = shared.links().game_server.map(ServerAddress::from);
         let sent_at = Instant::now();
         send(&mut to_bridge, &BridgeRequest::State(state)).await?;
         let action = tokio::time::timeout(REPLY_TIMEOUT, next_action(&mut from_bridge))
@@ -300,6 +319,8 @@ mod tests {
         let json = serde_json::to_value(BridgeRequest::State(state)).unwrap();
         assert_eq!(json["type"], "state");
         assert!(json["payload"]["me"]["parts"].is_array());
+        assert!(json["payload"]["me"]["id"].is_u64());
+        assert!(json["payload"].as_object().unwrap().contains_key("server"));
     }
 
     #[test]
