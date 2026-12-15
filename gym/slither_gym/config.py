@@ -152,8 +152,16 @@ class RewardConfig:
     entrapped_penalty: float = 0.5
     entrapping_reward: float = 0.5
     entrapping_extra_victim: float = 0.5
-    team_kill_share: float = 0.5  # of a teammate's kill reward, paid to each other teammate
-    friendly_fire_penalty: float = 1.0  # for killing a teammate, instead of a kill reward
+    # A teammate's kill pays each other teammate `team_kill_share` of its reward when they were
+    # within `assist_radius` of the killer (an assist), and only `distant_team_kill_share` when not.
+    team_kill_share: float = 0.5
+    distant_team_kill_share: float = 0.1
+    assist_radius: float = 1000.0
+    # Potential-based: `cohesion_reward` per teammate within `cohesion_radius`, paid on moving
+    # into range and returned on leaving it, so teams learn to hunt close without huddling.
+    cohesion_reward: float = 0.1
+    cohesion_radius: float = 1200.0
+    friendly_fire_penalty: float = 2.0  # for killing a teammate: more than dying costs
     alive_bonus: float = 0.0
 
 
