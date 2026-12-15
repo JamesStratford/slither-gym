@@ -19,7 +19,7 @@ import math
 
 import torch
 
-from slither_gym import mechanics
+from slither_gym import enclosure, mechanics
 from slither_gym.config import ObservationConfig
 from slither_gym.sim import Snapshot
 
@@ -27,6 +27,7 @@ FOOD, OTHER_BODY, OTHER_HEAD, RELATIVE_SIZE, OWN_BODY, OUTSIDE, HEADING_ALONG, H
 BASE_CHANNELS = 6  # per view, without the motion channels
 MOTION_CHANNELS = 2
 NUM_SCALARS = 8
+ENCLOSURE_SCALARS = 6
 
 _FOOD_SATURATION = math.log1p(10.0)
 _SCORE_NORMALIZER = math.log(10_000.0)
@@ -74,7 +75,10 @@ class ObservationEncoder:
         for view, pose in enumerate(poses):
             grid[:, :, view * channels_per_view(self.config) + OUTSIDE] = self._outside_arena(snapshot, pose)
         grid_uint8 = (grid.clamp(0, 1) * 255).round().to(torch.uint8)
-        return grid_uint8, self._scalars(snapshot, poses[0], observers)
+        scalars = self._scalars(snapshot, poses[0], observers)
+        if self.config.enclosure:
+            scalars = torch.cat((scalars, enclosure_features(snapshot, observers)), dim=-1)
+        return grid_uint8, scalars
 
     def _empty_canvas(self, pose: "_ObserverPose") -> torch.Tensor:
         """Flat (B, So, C*G*G + spare) buffer: the grid followed by spare cells that absorb
@@ -206,6 +210,29 @@ class _ObserverPose:
                 radius * zoom_out, config.grid_size)
             for radius in radii
         ]
+
+
+def observer_frames(snapshot: Snapshot, observers: torch.Tensor, config: ObservationConfig):
+    """Each observer's coarse-view frame: head (B, So, 2), heading (B, So), view radius (B, So)."""
+    coarse = _ObserverPose.views_from_snapshot(snapshot, observers, config)[0]
+    return coarse.head_xy, coarse.heading, coarse.view_radius
+
+
+def enclosure_features(snapshot: Snapshot, observers: torch.Tensor) -> torch.Tensor:
+    """(B, So, ENCLOSURE_SCALARS): how trapped each observer is and where its way out lies, then
+    how tightly it holds its best-trapped victim and how many victims it is trapping."""
+    measured = enclosure.measure(snapshot)
+    held = measured.shares * measured.blocked[..., None]  # (B, V, J): J's hold on V
+    held_by_observer = held[:, :, observers].transpose(1, 2)  # (B, So, V)
+    victims = (measured.shares[:, :, observers] >= enclosure.VICTIM_SHARE) & (measured.trap_level[..., None] > 0)
+    return torch.stack((
+        measured.blocked[:, observers],
+        torch.sin(measured.gap_angle[:, observers]),
+        torch.cos(measured.gap_angle[:, observers]),
+        measured.gap_width[:, observers],
+        held_by_observer.amax(-1),
+        (victims.sum(1).float() / 4.0).clamp(max=1.0),
+    ), dim=-1)
 
 
 def _nonzero_unit(signed: torch.Tensor) -> torch.Tensor:

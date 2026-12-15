@@ -46,8 +46,10 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   like the game's camera. Channels: food, other bodies (thickness), other heads (boosting or
   not), relative size of others, own body, outside the arena, and two motion channels with
   each other snake's heading relative to ours, drawn on its head. Eight scalars add score, size,
-  boost availability, border distance and direction to the centre, followed by the policy's
-  previous action (turn one-hot and boost), so it knows what it has committed to while that
+  boost availability, border distance and direction to the centre; six describe
+  encirclement (how much of the circle round the head other bodies block, the widest gap's
+  direction and width, and how tightly the snake holds its best-trapped victim and how many it
+  is trapping; `--observation.enclosure`); then the policy's previous action (turn one-hot and boost), so it knows what it has committed to while that
   action is still taking effect.
   `--observation.fine_view_radius 0` turns the fine view off and `--observation.motion_channels false`
   the motion channels, and `--observation.previous_action false` the previous action (older
@@ -68,7 +70,12 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   Eating a dead snake's food pays a further 0.002 per unit, so the predator goes back to eat
   its kills; boost trails don't count, so this can't be farmed. Training logs
   `episode/prey_score` (total score of the snakes a life killed) and `episode/corpse_eaten`,
-  and the gauntlet reports prey score per minute.
+  and the gauntlet reports prey score per minute. Encirclement is shaped from 80% of a
+  snake's circle blocked to fully closed: the trapped snake pays up to `entrapped_penalty`
+  (0.5), and the snakes forming the trap gain up to `entrapping_reward` (0.5) weighted by their
+  share of the wall and the victim's size, half as much again for each extra victim. Both are
+  potential differences, paid as the trap tightens and returned as it loosens or the victim
+  escapes, so trapping never pays more than finishing the kill.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from the league) and scripted bots. The league keeps recent snapshots (one per
   25 updates) and an archive across the whole run (one per 250); worlds are split into four
@@ -106,6 +113,11 @@ its torso, so it can track snakes that leave view and keep to a plan. Minibatche
 whole learner rollouts, which the LSTM replays in order from the memory each learner had at
 the start. Resuming a memoryless checkpoint adds the LSTM with a zero output layer, so the
 policy starts out playing exactly as before.
+
+An auxiliary output (`--network.opponent_prediction`) learns to predict where every other
+snake's head will be a second ahead, as a 16×16 map of the coarse view. Targets come from the
+rollout itself, and the loss (`--ppo.prediction_coef`, 0.5) shapes the shared layers to model
+what opponents intend. Nothing acts on the prediction, and only training evaluates it.
 
 ## Setup
 
@@ -189,6 +201,8 @@ gym/
     league.py       opponent league: recent and archived snapshots, prioritised picks
     opponents.py    plays the opponent slots, one snapshot per group of worlds
     exploiters.py   policies trained to beat the main one, graduating into its league
+    enclosure.py    how encircled each snake is, for inputs and reward shaping
+    prediction.py   opponent prediction targets and loss
     watch.py        pygame viewer
     bridge.py       websocket server for the real game
     gauntlet.py     checkpoint evaluation and Elo

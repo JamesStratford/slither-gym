@@ -2,10 +2,10 @@ from dataclasses import replace
 
 import torch
 
-from slither_gym.checkpoint import load_policy
+from slither_gym.checkpoint import build_policy, load_policy
 from slither_gym.config import ExploiterConfig, NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
 from slither_gym.env import NUM_TURNS, STRAIGHT_ACTION, SelfPlayArena
-from slither_gym.observation import NUM_SCALARS
+from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS
 from slither_gym.sim import BORDER, DecisionEvents
 from slither_gym.train import PPOTrainer
 
@@ -18,7 +18,7 @@ def tiny_config() -> TrainConfig:
         observation=ObservationConfig(grid_size=32),
         ppo=PPOConfig(total_steps=4 * 8 * 4, rollout_length=8, epochs=2, minibatch_size=16,
                       snapshot_interval=1, opponent_refresh_interval=1, checkpoint_interval=2,
-                      archive_interval=2, opponent_groups=2),
+                      archive_interval=2, opponent_groups=2, prediction_horizon=3),
         exploiter=ExploiterConfig(worlds=0),
     )
 
@@ -162,7 +162,7 @@ def test_replaying_a_rollout_reproduces_the_decisions_made_with_memory(tmp_path)
     assert rollout.starts[1, 0] and not rollout.starts[1, 1:].any()
     segments = rollout.segments(sequences=True)
     with torch.no_grad():
-        log_probs, _, values = trainer.policy.evaluate(segments.grid, segments.scalars, segments.actions,
+        log_probs, _, values, _ = trainer.policy.evaluate(segments.grid, segments.scalars, segments.actions,
                                                        segments.starts, segments.memory)
     assert torch.allclose(log_probs, rollout.log_probs, atol=1e-4)
     assert torch.allclose(values, rollout.values, atol=1e-4)
@@ -202,18 +202,19 @@ def test_previous_action_is_observed_and_cleared_at_death():
     actions[..., 0], actions[..., 1] = 2, 1
     env.advance(actions)
     scalars = env.observe().scalars
-    assert scalars.shape[-1] == NUM_SCALARS + NUM_TURNS + 1
-    assert scalars[0, 0, NUM_SCALARS + 2] == 1.0 and scalars[0, 0, -1] == 1.0
+    previous = NUM_SCALARS + ENCLOSURE_SCALARS  # the previous action comes after the enclosure inputs
+    assert scalars.shape[-1] == previous + NUM_TURNS + 1
+    assert scalars[0, 0, previous + 2] == 1.0 and scalars[0, 0, -1] == 1.0
     died = torch.zeros_like(env.arena.alive)
     died[0, 0] = True
     env._start_new_lives(died)
     scalars = env.observe().scalars
-    assert scalars[0, 0, NUM_SCALARS + STRAIGHT_ACTION] == 1.0 and scalars[0, 0, -1] == 0.0
+    assert scalars[0, 0, previous + STRAIGHT_ACTION] == 1.0 and scalars[0, 0, -1] == 0.0
 
 
 def test_resuming_with_new_inputs_keeps_the_trained_policy(tmp_path):
     old_inputs = replace(tiny_config(), observation=ObservationConfig(grid_size=32, motion_channels=False,
-                                                                      previous_action=False))
+                                                                      previous_action=False, enclosure=False))
     PPOTrainer(old_inputs, tmp_path, torch.device("cpu"), compile=False).train()
     old_policy, _ = load_policy(tmp_path / "checkpoints" / "latest.pt", "cpu")
     longer = replace(tiny_config(), ppo=replace(tiny_config().ppo, total_steps=tiny_config().ppo.total_steps * 2))
@@ -231,7 +232,7 @@ def test_resuming_with_new_inputs_keeps_the_trained_policy(tmp_path):
 
 def test_growing_the_network_keeps_the_trained_policy_and_its_optimizer_state(tmp_path):
     shallow = replace(tiny_config(), network=NetworkConfig(memory_size=0, blocks_per_stage=2),
-                      observation=ObservationConfig(grid_size=32, previous_action=False))
+                      observation=ObservationConfig(grid_size=32, previous_action=False, enclosure=False))
     first = PPOTrainer(shallow, tmp_path, torch.device("cpu"), compile=False)
     first.train()
     old_policy, _ = load_policy(tmp_path / "checkpoints" / "latest.pt", "cpu")
@@ -315,3 +316,67 @@ def test_the_exploiter_is_saved_and_restored_with_the_run(tmp_path):
     for saved, restored in zip(first.exploiter.exploiter.policy.parameters(),
                                resumed.exploiter.exploiter.policy.parameters()):
         assert torch.equal(saved, restored)
+
+
+
+def test_prediction_targets_mark_where_other_heads_went(tmp_path):
+    from slither_gym import prediction
+
+    torch.manual_seed(0)
+    crowded = replace(tiny_config(), arena=replace(tiny_config().arena, arena_radius_range=(700.0, 700.0)))
+    trainer = PPOTrainer(crowded, tmp_path, torch.device("cpu"), compile=False)
+    observation = trainer.env.reset()
+    trainer.opponents.choose(trainer.league, trainer.league_rng)
+    rollout, _ = trainer._collect_rollout(observation)
+    horizon = trainer.ppo.prediction_horizon
+    assert rollout.has_prediction_target[: -horizon].all() and not rollout.has_prediction_target[-horizon:].any()
+    marked = rollout.prediction_target[: -horizon].sum(-1)
+    assert (marked > 0).float().mean() > 0.5  # other heads are usually in view a moment later
+    assert marked.max() <= trainer.config.arena.snakes_per_world - 1  # never its own head
+
+    metrics = trainer._optimize(rollout)
+    assert metrics["loss/prediction"] > 0 and 0.0 <= metrics["rollout/trapped"] <= 1.0
+
+
+
+def test_a_head_ahead_lands_ahead_on_the_prediction_map():
+    from slither_gym import prediction
+
+    log = prediction.FrameLog.allocate(2, 1, 1, 2, "cpu")
+    for step in range(2):
+        log.origin[step], log.heading[step], log.view_radius[step] = torch.zeros(1, 1, 2), 0.0, 1000.0
+        log.heads[step], log.alive[step] = torch.tensor([[[0.0, 0.0], [400.0, 0.0]]]), True
+    maps, has_target = prediction.targets(log, horizon=1)
+    row, col = divmod(int(maps[0, 0].argmax()), prediction.GRID)
+    assert maps[0, 0].sum() == 1 and (row, col) == (4, prediction.GRID // 2)  # 400 ahead, centred
+    assert has_target.tolist() == [[True], [False]]
+    log.life[1, 0, 1] = 1  # the other snake respawned in between: no target for it
+    assert prediction.targets(log, horizon=1)[0][0, 0].sum() == 0
+
+
+def test_resuming_with_a_grown_network_keeps_the_league_and_exploiter(tmp_path):
+    old = replace(with_exploiter(tiny_config(), min_updates=100),
+                  observation=ObservationConfig(grid_size=32, enclosure=False),
+                  network=NetworkConfig(opponent_prediction=False))
+    first = PPOTrainer(old, tmp_path, torch.device("cpu"), compile=False)
+    first.train()
+    league_size = len(first.league.snapshots)
+
+    new = with_exploiter(tiny_config(), min_updates=100)
+    new = replace(new, ppo=replace(new.ppo, total_steps=new.ppo.total_steps * 2))
+    resumed = PPOTrainer(new, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    assert len(resumed.league.snapshots) == league_size and resumed.league.fits(resumed.policy)
+    assert resumed.exploiter.age == first.exploiter.age  # the same exploiter, grown
+
+    observation = resumed.env.reset().flatten()
+    snapshot = resumed.league.snapshots[0]
+    old_policy, new_policy = build_policy(old), build_policy(new)
+    old_policy.load_state_dict(first.league.snapshots[0].weights)
+    new_policy.load_state_dict(snapshot.weights)
+    old_scalars = torch.cat((observation.scalars[:, :NUM_SCALARS], observation.scalars[:, NUM_SCALARS + ENCLOSURE_SCALARS:]), -1)
+    with torch.no_grad():
+        for grown, original in zip(new_policy(observation.grid, observation.scalars)[:3],
+                                   old_policy(observation.grid, old_scalars)[:3]):
+            assert torch.allclose(grown, original, atol=1e-5)  # the grown snapshot plays as it did
+    resumed.train()

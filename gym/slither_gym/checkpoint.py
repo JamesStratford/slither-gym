@@ -9,7 +9,8 @@ from slither_gym.config import (
     ArenaConfig, ExploiterConfig, GameConstants, NetworkConfig, ObservationConfig, PPOConfig, RewardConfig,
     TrainConfig,
 )
-from slither_gym.env import scalar_count
+from slither_gym.env import scalar_count, scalar_layout
+from slither_gym import prediction
 from slither_gym.network import ActorCritic
 from slither_gym.observation import channels_per_view, num_views, observation_channels
 
@@ -20,11 +21,13 @@ SCALAR_WEIGHT = "scalar_encoder.0.weight"
 # Fields added after checkpoints already existed, with the value that reproduces what those
 # checkpoints were trained with (new runs get the dataclass default instead).
 _LEGACY_DEFAULTS = {
-    "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False},
+    "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False,
+                    "enclosure": False},
     "arena": {"action_delay_max": 0},
-    "network": {"memory_size": 0, "blocks_per_stage": 2},
+    "network": {"memory_size": 0, "blocks_per_stage": 2, "opponent_prediction": False},
     "exploiter": {"worlds": 0},
-    "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0, "corpse_food_per_score": 0.0},
+    "reward": {"growth_per_log_score": 0.0, "kill_bonus_per_log_victim_score": 0.0, "corpse_food_per_score": 0.0,
+               "entrapped_penalty": 0.0, "entrapping_reward": 0.0},
 }
 
 
@@ -51,27 +54,29 @@ def config_to_dict(config: TrainConfig) -> dict:
 def build_policy(config: TrainConfig) -> ActorCritic:
     return ActorCritic(config.observation.grid_size, observation_channels(config.observation),
                        memory_size=config.network.memory_size, scalar_size=scalar_count(config.observation),
-                       blocks_per_stage=config.network.blocks_per_stage)
+                       blocks_per_stage=config.network.blocks_per_stage,
+                       prediction_cells=prediction.CELLS if config.network.opponent_prediction else 0)
 
 
 def input_widenings(saved: ObservationConfig, wanted: ObservationConfig) -> dict[str, tuple[list[int], int]]:
     """For each input weight a resumed checkpoint must widen: where its old inputs go, and the new width.
 
-    Only inputs can be added (motion channels, the previous action): any other observation
-    change alters what the existing inputs mean, and the trained weights would no longer fit.
+    Only inputs can be added (motion channels, the previous action, enclosure): any other
+    observation change alters what the existing inputs mean, and the trained weights would no
+    longer fit.
     """
-    if replace(saved, motion_channels=wanted.motion_channels, previous_action=wanted.previous_action) != wanted:
-        raise ValueError("a resumed checkpoint can gain motion channels or the previous action, but its "
-                         "other observation settings must stay as trained")
-    if (saved.motion_channels and not wanted.motion_channels) or (saved.previous_action and not wanted.previous_action):
+    added = ("motion_channels", "previous_action", "enclosure")
+    if replace(saved, **{name: getattr(wanted, name) for name in added}) != wanted:
+        raise ValueError("a resumed checkpoint can gain inputs, but its other observation settings must stay as trained")
+    if any(getattr(saved, name) and not getattr(wanted, name) for name in added):
         raise ValueError("a resumed checkpoint can't drop inputs it was trained with")
     widenings = {}
-    if saved.motion_channels != wanted.motion_channels:
-        wanted_layout = _channel_layout(wanted)
-        channel_map = [wanted_layout.index(channel) for channel in _channel_layout(saved)]
-        widenings[INPUT_WEIGHT] = (channel_map, observation_channels(wanted))
-    if saved.previous_action != wanted.previous_action:
-        widenings[SCALAR_WEIGHT] = (list(range(scalar_count(saved))), scalar_count(wanted))
+    for name, saved_layout, wanted_layout in (
+        (INPUT_WEIGHT, _channel_layout(saved), _channel_layout(wanted)),
+        (SCALAR_WEIGHT, scalar_layout(saved), scalar_layout(wanted)),
+    ):
+        if saved_layout != wanted_layout:
+            widenings[name] = ([wanted_layout.index(entry) for entry in saved_layout], len(wanted_layout))
     return widenings
 
 

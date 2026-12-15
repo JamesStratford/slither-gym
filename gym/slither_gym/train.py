@@ -23,6 +23,7 @@ from slither_gym.env import ROLE_NAMES, EpisodeStats, Observation, SelfPlayArena
 from slither_gym.league import OpponentLeague
 from slither_gym.network import Memory, forget
 from slither_gym.opponents import OpponentPlayers
+from slither_gym import prediction
 
 LEAGUE_FILE = "league.pt"  # beside the checkpoints, so update_*.pt files stay small
 EXPLOITER_FILE = "exploiter.pt"
@@ -114,6 +115,8 @@ class Rollout:
     dones: torch.Tensor
     starts: torch.Tensor  # first decision of a new life, where memory resets
     memory: Memory | None = None  # what each learner remembered before the rollout
+    prediction_target: torch.Tensor | None = None  # (T, N, cells) where other heads went next
+    has_prediction_target: torch.Tensor | None = None  # (T, N)
     advantages: torch.Tensor | None = None
     returns: torch.Tensor | None = None
 
@@ -131,10 +134,11 @@ class Rollout:
         """Training data cut along dim 1. With `sequences`, each learner's whole rollout is one
         segment, in order, so memory can be replayed; otherwise every decision is its own."""
         fields = (self.grid, self.scalars, self.actions, self.starts, self.log_probs, self.values,
-                  self.advantages, self.returns)
+                  self.advantages, self.returns, self.prediction_target, self.has_prediction_target)
         if sequences:
             return Segments(*fields, memory=self.memory)
-        return Segments(*(tensor.flatten(0, 1).unsqueeze(0) for tensor in fields), memory=None)
+        flat = lambda tensor: None if tensor is None else tensor.flatten(0, 1).unsqueeze(0)
+        return Segments(*(flat(tensor) for tensor in fields), memory=None)
 
 
 @dataclass
@@ -149,6 +153,8 @@ class Segments:
     values: torch.Tensor
     advantages: torch.Tensor
     returns: torch.Tensor
+    prediction_target: torch.Tensor | None
+    has_prediction_target: torch.Tensor | None
     memory: Memory | None
 
     @property
@@ -162,8 +168,8 @@ class Segments:
     def select(self, index: torch.Tensor) -> "Segments":
         memory = None if self.memory is None else (self.memory[0][index], self.memory[1][index])
         tensors = (self.grid, self.scalars, self.actions, self.starts, self.log_probs, self.values,
-                   self.advantages, self.returns)
-        return Segments(*(tensor[:, index] for tensor in tensors), memory=memory)
+                   self.advantages, self.returns, self.prediction_target, self.has_prediction_target)
+        return Segments(*(None if tensor is None else tensor[:, index] for tensor in tensors), memory=memory)
 
 
 class PPOTrainer:
@@ -179,6 +185,8 @@ class PPOTrainer:
 
         self.policy = build_policy(config).to(device).to(memory_format=torch.channels_last)
         self.uses_memory = config.network.memory_size > 0
+        self.predicts_opponents = config.network.opponent_prediction
+        self.learner_slots = torch.arange(config.arena.learner_snakes_per_world, device=device)
         self.learner_memory = self.policy.initial_memory(self.num_agents, device)
         self.optimizer = self._new_optimizer()
         # Static shapes: each batch size (learners, opponents, minibatch) gets specialised kernels.
@@ -237,9 +245,9 @@ class PPOTrainer:
         self.update = checkpoint["update"]
         self.global_step = checkpoint["global_step"]
         self.reward_scaler.load_state_dict(checkpoint["reward_scaler"])
-        self._load_league(path.parent / LEAGUE_FILE)
+        self._load_league(path.parent / LEAGUE_FILE, saved)
         if self.exploiter:
-            self.exploiter.restore(path.parent / EXPLOITER_FILE)
+            self.exploiter.restore(path.parent / EXPLOITER_FILE, saved)
 
     def _index_optimizer_state_like_this_policy(self, optimizer: dict, saved: TrainConfig) -> None:
         """Re-key Adam's per-parameter state from the checkpoint's parameter order to this policy's.
@@ -272,17 +280,30 @@ class PPOTrainer:
         print(f"grew the network by {len(added)} tensors ({', '.join(sorted({key.rsplit('.', 2)[0] for key in added}))}), "
               f"starting silent", flush=True)
 
-    def _load_league(self, path: Path) -> None:
-        """Restore the run's league if it fits this policy; otherwise start one from the learner."""
+    def _load_league(self, path: Path, saved: TrainConfig) -> None:
+        """Restore the run's league, grown to this policy's architecture like the checkpoint itself.
+        Without a saved league, start one from the learner."""
         self.league = OpponentLeague(self.ppo)
-        if path.exists():
-            self.league.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
-            if self.league.fits(self.policy):
-                print(f"restored a league of {len(self.league.snapshots)} snapshots", flush=True)
-                return
-            print("the saved league doesn't fit this policy's architecture: starting a new one", flush=True)
-            self.league = OpponentLeague(self.ppo)
-        self.league.add(self.policy, self.update)
+        if not path.exists():
+            self.league.add(self.policy, self.update)
+            return
+        self.league.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
+        if not self.league.fits(self.policy):
+            for snapshot in self.league.snapshots:
+                snapshot.weights = self.grown_weights(snapshot.weights, saved)
+            print("grew the league's snapshots to this policy's architecture", flush=True)
+        print(f"restored a league of {len(self.league.snapshots)} snapshots", flush=True)
+
+    def grown_weights(self, state: dict, saved: TrainConfig) -> dict:
+        """Weights saved for `saved`'s architecture, adapted to this policy's: added inputs get zero
+        weights and added layers start as a fresh policy's do (silent), so they act as they did."""
+        if saved.observation != self.config.observation:
+            state = adapt_policy_state(state, saved.observation, self.config.observation)
+        fresh = build_policy(self.config).state_dict()
+        unexpected = set(state) - set(fresh)
+        if unexpected:
+            raise RuntimeError(f"saved weights have layers this policy lacks: {sorted(unexpected)}")
+        return {**fresh, **{key: value.cpu() for key, value in state.items()}}
 
     def _adapt_to_wider_input(self, checkpoint: dict, saved_observation) -> None:
         """Widen a checkpoint's input weights and their Adam moments in place to this run's inputs.
@@ -375,8 +396,11 @@ class PPOTrainer:
         learners = self.learners_per_world
         rollout = Rollout.allocate(self.ppo.rollout_length, self.num_agents, observation, self.device)
         rollout.memory = _detached_copy(self.learner_memory)
+        frames = self._frame_log() if self.predicts_opponents else None
         self.policy.eval()
         for step in range(self.ppo.rollout_length):
+            if frames is not None:
+                frames.record(step, self.env.arena.snapshot(), self.env.life, self.learner_slots, self.config.observation)
             learner_obs = observation.slots(0, learners).flatten()
             with _autocast(self.device):
                 actions, log_probs, values, self.learner_memory = self._policy_act(
@@ -408,7 +432,16 @@ class PPOTrainer:
         with _autocast(self.device):
             _, _, last_value, _ = self._policy_act(learner_obs.grid, learner_obs.scalars, self.learner_memory)
         self._compute_advantages(rollout, last_value)
+        if frames is not None:
+            rollout.prediction_target, rollout.has_prediction_target = prediction.targets(
+                frames, self.ppo.prediction_horizon
+            )
         return rollout, observation
+
+    def _frame_log(self) -> "prediction.FrameLog":
+        arena = self.config.arena
+        return prediction.FrameLog.allocate(self.ppo.rollout_length, arena.num_worlds, self.learners_per_world,
+                                            arena.snakes_per_world, self.device)
 
     def _with_opponent_actions(self, learner_actions: torch.Tensor, observation: Observation) -> torch.Tensor:
         worlds, learners = self.config.arena.num_worlds, self.learners_per_world
@@ -439,7 +472,7 @@ class PPOTrainer:
         segments = rollout.segments(sequences=self.uses_memory)
         segments_per_batch = max(1, self.ppo.minibatch_size // segments.length)
 
-        totals = torch.zeros(6, device=self.device)
+        totals = torch.zeros(7, device=self.device)
         minibatches = 0
         for _ in range(self.ppo.epochs):
             order = torch.randperm(segments.count, device=self.device)
@@ -447,22 +480,34 @@ class PPOTrainer:
                 totals += self._optimize_minibatch(segments.select(batch))
                 minibatches += 1
 
-        policy_loss, value_loss, entropy, approx_kl, clip_fraction, grad_norm = (totals / minibatches).tolist()
+        policy_loss, value_loss, entropy, approx_kl, clip_fraction, grad_norm, prediction_loss = (
+            totals / minibatches
+        ).tolist()
         returns, old_values = rollout.returns, rollout.values
         explained_variance = 1.0 - (returns - old_values).var() / returns.var().clamp_min(1e-8)
         return {
             "loss/policy": policy_loss, "loss/value": value_loss, "loss/entropy": entropy,
             "loss/approx_kl": approx_kl, "loss/clip_fraction": clip_fraction, "loss/grad_norm": grad_norm,
             "loss/explained_variance": explained_variance.item(),
+            "loss/prediction": prediction_loss,
+            **self._trap_rates(),
             "rollout/reward_mean": rollout.rewards.mean().item(),
             "rollout/boost_rate": rollout.actions[..., 1].float().mean().item(),
             "lr": self.optimizer.param_groups[0]["lr"],
         }
 
+    def _trap_rates(self) -> dict[str, float]:
+        """Share of learner decisions spent trapped (80%+ enclosed) and trapping someone, then reset."""
+        decisions, trapped, trapping = self.env.trap_tally.tolist()
+        self.env.trap_tally.zero_()
+        if not decisions:
+            return {}
+        return {"rollout/trapped": trapped / decisions, "rollout/trapping": trapping / decisions}
+
     def _optimize_minibatch(self, batch: Segments):
         ppo = self.ppo
         with _autocast(self.device):
-            log_probs, entropy, values = self._policy_evaluate(
+            log_probs, entropy, values, predicted = self._policy_evaluate(
                 batch.grid, batch.scalars, batch.actions, batch.starts, batch.memory
             )
         old_log_probs, old_values, returns = batch.log_probs, batch.values, batch.returns
@@ -476,6 +521,11 @@ class PPOTrainer:
         value_loss = 0.5 * torch.max((values - returns) ** 2, (clipped_values - returns) ** 2).mean()
         entropy_mean = entropy.mean()
         loss = policy_loss + ppo.value_coef * value_loss - ppo.entropy_coef * entropy_mean
+        prediction_loss = torch.zeros((), device=self.device)
+        if predicted is not None:
+            prediction_loss = prediction.prediction_loss(predicted, batch.prediction_target,
+                                                         batch.has_prediction_target)
+            loss = loss + ppo.prediction_coef * prediction_loss
 
         self.optimizer.zero_grad(set_to_none=True)
         loss.backward()
@@ -485,12 +535,16 @@ class PPOTrainer:
         with torch.no_grad():
             approx_kl = ((ratio - 1) - log_ratio).mean()
             clip_fraction = ((ratio - 1).abs() > ppo.clip_coef).float().mean()
-        return torch.stack((policy_loss, value_loss, entropy_mean, approx_kl, clip_fraction, grad_norm)).detach()
+        return torch.stack((policy_loss, value_loss, entropy_mean, approx_kl, clip_fraction, grad_norm,
+                            prediction_loss)).detach()
 
     # ------------------------------------------------------------------ logging
 
     def _print_progress(self, metrics: dict[str, float]) -> None:
         exploiter = self.exploiter.progress() if self.exploiter else ""
+        if "rollout/trapped" in metrics:
+            exploiter = (f" | trapped {metrics['rollout/trapped']:.1%} trapping {metrics['rollout/trapping']:.1%}"
+                         + exploiter)
         print(
             f"update {self.update:5d} | steps {self.global_step / 1e6:8.2f}M | "
             f"sps {metrics['time/steps_per_second']:7.0f} | "
