@@ -245,9 +245,9 @@ class PPOTrainer:
         self.update = checkpoint["update"]
         self.global_step = checkpoint["global_step"]
         self.reward_scaler.load_state_dict(checkpoint["reward_scaler"])
-        self._load_league(path.parent / LEAGUE_FILE)
+        self._load_league(path.parent / LEAGUE_FILE, saved)
         if self.exploiter:
-            self.exploiter.restore(path.parent / EXPLOITER_FILE)
+            self.exploiter.restore(path.parent / EXPLOITER_FILE, saved)
 
     def _index_optimizer_state_like_this_policy(self, optimizer: dict, saved: TrainConfig) -> None:
         """Re-key Adam's per-parameter state from the checkpoint's parameter order to this policy's.
@@ -280,17 +280,30 @@ class PPOTrainer:
         print(f"grew the network by {len(added)} tensors ({', '.join(sorted({key.rsplit('.', 2)[0] for key in added}))}), "
               f"starting silent", flush=True)
 
-    def _load_league(self, path: Path) -> None:
-        """Restore the run's league if it fits this policy; otherwise start one from the learner."""
+    def _load_league(self, path: Path, saved: TrainConfig) -> None:
+        """Restore the run's league, grown to this policy's architecture like the checkpoint itself.
+        Without a saved league, start one from the learner."""
         self.league = OpponentLeague(self.ppo)
-        if path.exists():
-            self.league.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
-            if self.league.fits(self.policy):
-                print(f"restored a league of {len(self.league.snapshots)} snapshots", flush=True)
-                return
-            print("the saved league doesn't fit this policy's architecture: starting a new one", flush=True)
-            self.league = OpponentLeague(self.ppo)
-        self.league.add(self.policy, self.update)
+        if not path.exists():
+            self.league.add(self.policy, self.update)
+            return
+        self.league.load_state_dict(torch.load(path, map_location="cpu", weights_only=False))
+        if not self.league.fits(self.policy):
+            for snapshot in self.league.snapshots:
+                snapshot.weights = self.grown_weights(snapshot.weights, saved)
+            print("grew the league's snapshots to this policy's architecture", flush=True)
+        print(f"restored a league of {len(self.league.snapshots)} snapshots", flush=True)
+
+    def grown_weights(self, state: dict, saved: TrainConfig) -> dict:
+        """Weights saved for `saved`'s architecture, adapted to this policy's: added inputs get zero
+        weights and added layers start as a fresh policy's do (silent), so they act as they did."""
+        if saved.observation != self.config.observation:
+            state = adapt_policy_state(state, saved.observation, self.config.observation)
+        fresh = build_policy(self.config).state_dict()
+        unexpected = set(state) - set(fresh)
+        if unexpected:
+            raise RuntimeError(f"saved weights have layers this policy lacks: {sorted(unexpected)}")
+        return {**fresh, **{key: value.cpu() for key, value in state.items()}}
 
     def _adapt_to_wider_input(self, checkpoint: dict, saved_observation) -> None:
         """Widen a checkpoint's input weights and their Adam moments in place to this run's inputs.

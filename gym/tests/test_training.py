@@ -2,7 +2,7 @@ from dataclasses import replace
 
 import torch
 
-from slither_gym.checkpoint import load_policy
+from slither_gym.checkpoint import build_policy, load_policy
 from slither_gym.config import ExploiterConfig, NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
 from slither_gym.env import NUM_TURNS, STRAIGHT_ACTION, SelfPlayArena
 from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS
@@ -352,3 +352,31 @@ def test_a_head_ahead_lands_ahead_on_the_prediction_map():
     assert has_target.tolist() == [[True], [False]]
     log.life[1, 0, 1] = 1  # the other snake respawned in between: no target for it
     assert prediction.targets(log, horizon=1)[0][0, 0].sum() == 0
+
+
+def test_resuming_with_a_grown_network_keeps_the_league_and_exploiter(tmp_path):
+    old = replace(with_exploiter(tiny_config(), min_updates=100),
+                  observation=ObservationConfig(grid_size=32, enclosure=False),
+                  network=NetworkConfig(opponent_prediction=False))
+    first = PPOTrainer(old, tmp_path, torch.device("cpu"), compile=False)
+    first.train()
+    league_size = len(first.league.snapshots)
+
+    new = with_exploiter(tiny_config(), min_updates=100)
+    new = replace(new, ppo=replace(new.ppo, total_steps=new.ppo.total_steps * 2))
+    resumed = PPOTrainer(new, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    assert len(resumed.league.snapshots) == league_size and resumed.league.fits(resumed.policy)
+    assert resumed.exploiter.age == first.exploiter.age  # the same exploiter, grown
+
+    observation = resumed.env.reset().flatten()
+    snapshot = resumed.league.snapshots[0]
+    old_policy, new_policy = build_policy(old), build_policy(new)
+    old_policy.load_state_dict(first.league.snapshots[0].weights)
+    new_policy.load_state_dict(snapshot.weights)
+    old_scalars = torch.cat((observation.scalars[:, :NUM_SCALARS], observation.scalars[:, NUM_SCALARS + ENCLOSURE_SCALARS:]), -1)
+    with torch.no_grad():
+        for grown, original in zip(new_policy(observation.grid, observation.scalars)[:3],
+                                   old_policy(observation.grid, old_scalars)[:3]):
+            assert torch.allclose(grown, original, atol=1e-5)  # the grown snapshot plays as it did
+    resumed.train()
