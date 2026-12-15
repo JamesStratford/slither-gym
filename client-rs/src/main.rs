@@ -11,7 +11,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use clap::Parser;
+use clap::{ArgGroup, Parser};
 use tokio::sync::watch;
 
 use render::Control;
@@ -21,8 +21,11 @@ use shared::{Shared, Steering};
 /// `userscript/relay.user.js` there); this client decodes what the server sends, draws it, and
 /// steers the snake by mouse or by the slither-gym policy bridge.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version, group(ArgGroup::new("game_connection").args(["browser", "direct"])))]
 struct Arguments {
+    /// Print the live game servers and how much room each has, busiest first, and exit.
+    #[arg(long, exclusive = true)]
+    list_servers: bool,
     /// Run without a window, printing a status line every few seconds.
     #[arg(long)]
     headless: bool,
@@ -46,9 +49,10 @@ struct Arguments {
     /// Snake colour in `--direct` mode, 0..=8; omitted picks one at random.
     #[arg(long)]
     color: Option<u8>,
-    /// Force a single game server `ip:port` in `--direct` mode instead of the live list.
-    #[arg(long)]
-    server: Option<String>,
+    /// Join this game server `ip:port` every time, with `--browser` or `--direct`, instead of
+    /// letting the game pick (see `--list-servers`).
+    #[arg(long, requires = "game_connection")]
+    server: Option<SocketAddr>,
     /// Where the browser userscript connects (ignored with `--direct`).
     #[arg(long, default_value = "127.0.0.1:10044")]
     relay: SocketAddr,
@@ -63,18 +67,22 @@ struct Arguments {
 
 fn main() -> anyhow::Result<()> {
     let arguments = Arguments::parse();
+    if arguments.list_servers {
+        return print_server_list();
+    }
     let shared = Arc::new(Shared::default());
     let (steering, steering_updates) = watch::channel(None::<Steering>);
     let direct_join = arguments.direct.then(|| direct::Join {
         nick: arguments.nick.clone(),
         color: arguments.color.unwrap_or_else(random_color).min(8),
-        server: arguments.server.clone(),
+        server: arguments.server,
     });
     let browser = arguments.browser.then(|| browser::Options {
         chrome_path: arguments.chrome.clone(),
         headless: !arguments.show_browser,
         nick: arguments.nick.clone(),
         relay: arguments.relay,
+        server: arguments.server,
     });
     let network = run_network(
         arguments.relay,
@@ -107,6 +115,22 @@ fn main() -> anyhow::Result<()> {
         render::run(shared, steering, control).await;
         browser::close_launched();
     });
+    Ok(())
+}
+
+/// Print slither's live servers, busiest first, so one can be picked for `--server`.
+fn print_server_list() -> anyhow::Result<()> {
+    let runtime = tokio::runtime::Runtime::new()?;
+    let mut servers = runtime.block_on(direct::live_servers())?;
+    servers.sort_by_key(|server| server.room);
+    println!("{:<22} {:>5}", "server", "room");
+    for server in &servers {
+        let address = format!("{}:{}", server.ip, server.port);
+        let note = if server.active { "" } else { "  (the game never picks this one itself)" };
+        println!("{address:<22} {:>5}{note}", server.room);
+    }
+    println!("{} servers. Room is spare capacity from the server list (higher is emptier), not a live", servers.len());
+    println!("player count. Join one with: --browser --server <ip:port>");
     Ok(())
 }
 

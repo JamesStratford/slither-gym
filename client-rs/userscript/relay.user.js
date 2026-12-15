@@ -20,6 +20,9 @@
 // Client -> relay  {"type": "steer", "angle": radians, "boost": bool} | {"type": "release"}
 
 const RELAY_URL = 'ws://127.0.0.1:10044';
+// The game server to join, as { ip: '1.2.3.4', port: 444 }; null lets the game pick one. The Rust
+// client's --server fills this in when it injects the script.
+const FORCED_SERVER = null;
 const RECONNECT_MS = 2000;
 const STEER_DISTANCE = 300;      // virtual mouse distance from the head, in screen pixels
 const MENU_PAUSE_MS = 1000;      // time on the menu before pressing Play again
@@ -87,6 +90,19 @@ let playPressedAt = null;
 
 const backAtMenu = () => pageWindow.dead_mtm === -1 && !pageWindow.want_play && !pageWindow.connecting;
 
+// Press Play, pointing the game at FORCED_SERVER first. The game's forceOnce lasts for a single
+// join, so it is renewed before every press.
+const pressPlay = () => {
+    if (FORCED_SERVER) {
+        if (typeof pageWindow.forceOnce === 'function') {
+            pageWindow.forceOnce(FORCED_SERVER.ip, FORCED_SERVER.port);
+        } else {
+            console.warn('[slither-relay] the game has no forceOnce; it will pick its own server');
+        }
+    }
+    pageWindow.play_btn.elem.onclick();
+};
+
 const pressPlayOnceBackAtMenu = () => {
     const joining = playPressedAt !== null && Date.now() - playPressedAt < JOIN_TIMEOUT_MS;
     if (!hasPlayed || !relayOpen() || joining || !backAtMenu()) {
@@ -96,7 +112,7 @@ const pressPlayOnceBackAtMenu = () => {
     if (menuSince === null) menuSince = Date.now();
     if (Date.now() - menuSince < MENU_PAUSE_MS) return;
     menuSince = null;
-    pageWindow.play_btn.elem.onclick();
+    pressPlay();
     if (pageWindow.want_play) playPressedAt = Date.now();
 };
 
@@ -124,6 +140,8 @@ const install = () => {
         return originalRedraw.apply(this, args);
     };
     connectRelay();
+    // Lets the Rust client's --browser launcher start the first game through the same path.
+    pageWindow.slitherRelayPressPlay = pressPlay;
     console.log('[slither-relay] installed');
 };
 
