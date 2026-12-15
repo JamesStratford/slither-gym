@@ -347,12 +347,14 @@ class SelfPlayArena:
 
     def _regroup_potential(self) -> torch.Tensor:
         """(B, S) from -`regroup_reward` (nearest living teammate `regroup_range` away or more) up to 0
-        (alongside it), for snakes with a living teammate: the pull that brings a team together."""
+        (alongside it), log-scaled, for snakes with a living teammate: the pull that brings a team
+        together."""
         config = self.reward_config
         if not config.regroup_reward:
             return torch.zeros_like(self.enclosure_potential)
         nearest = self._nearest_teammate_distance()
-        apart = (nearest / config.regroup_range).clamp(max=1.0)
+        scale = config.regroup_scale
+        apart = (torch.log1p(nearest / scale) / math.log1p(config.regroup_range / scale)).clamp(max=1.0)
         return torch.where(nearest.isfinite(), -config.regroup_reward * apart, torch.zeros_like(apart))
 
     def _nearest_teammate_distance(self) -> torch.Tensor:
