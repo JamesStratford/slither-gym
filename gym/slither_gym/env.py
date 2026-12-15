@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 import torch
 
 from slither_gym import bots, enclosure
-from slither_gym.config import ObservationConfig, TrainConfig
+from slither_gym.config import ArenaConfig, ObservationConfig, TrainConfig
 from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS, TEAMMATE_SCALARS, ObservationEncoder
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
@@ -62,6 +62,17 @@ def team_ids(learners: int, opponents: int, bots: int, team_size: int) -> list[i
         ids += [next_team + slot // team_size for slot in range(members)]
         next_team += -(-members // team_size)
     return ids + list(range(next_team, next_team + bots))
+
+
+def world_teams(arena: ArenaConfig) -> torch.Tensor:
+    """(B, S) team ids: the first `team_world_share` of worlds play in teams of `team_size`,
+    the others solo."""
+    learners, opponents, bots = (arena.learner_snakes_per_world, arena.opponent_snakes_per_world,
+                                 arena.bot_snakes_per_world)
+    solo = team_ids(learners, opponents, bots, team_size=1)
+    teamed = team_ids(learners, opponents, bots, arena.team_size)
+    team_worlds = round(arena.team_world_share * arena.num_worlds) if arena.team_size > 1 else 0
+    return torch.tensor([teamed] * team_worlds + [solo] * (arena.num_worlds - team_worlds))
 
 
 @dataclass
@@ -120,9 +131,7 @@ class SelfPlayArena:
         self.role_of_slot = torch.tensor(
             [0] * learners + [1] * opponents + [2] * arena_config.bot_snakes_per_world, device=self.device
         )
-        self.team_of_slot = torch.tensor(
-            team_ids(learners, opponents, arena_config.bot_snakes_per_world, arena_config.team_size), device=self.device
-        )
+        self.team_of_slot = world_teams(arena_config).to(self.device)  # (B, S)
         self.turn_offsets = torch.tensor(TURN_OFFSETS, device=self.device)
         self._bot_actions = torch.compile(bots.heuristic_actions) if compile else bots.heuristic_actions
         self._strategy_weights = torch.tensor(arena_config.bot_strategy_weights, device=self.device)
@@ -280,7 +289,7 @@ class SelfPlayArena:
     def snapshot(self):
         """The arena's snapshot, with each slot's team."""
         snapshot = self.arena.snapshot()
-        return replace(snapshot, team=self.team_of_slot.expand(self.num_worlds, -1))
+        return replace(snapshot, team=self.team_of_slot)
 
     def _reward(self, events: DecisionEvents) -> torch.Tensor:
         config = self.reward_config
@@ -297,7 +306,7 @@ class SelfPlayArena:
 
     def _friendly(self, events: DecisionEvents) -> torch.Tensor:
         """(B, S) snakes that died to a teammate this decision."""
-        killer_team = self.team_of_slot[events.killed_by.clamp_min(0)]
+        killer_team = self.team_of_slot.gather(1, events.killed_by.clamp_min(0))
         return events.died & (events.killed_by >= 0) & (killer_team == self.team_of_slot)
 
     def _friendly_kills_by_learners(self, events: DecisionEvents) -> torch.Tensor:
@@ -310,9 +319,9 @@ class SelfPlayArena:
         friendly = self._friendly(events)
         worth = config.kill_bonus + config.kill_bonus_per_log_victim_score * self._log_size(events.score_at_death)
         earned = self._credit_to_killers(events, worth * ~friendly)  # (B, S) by killer
-        teams = int(self.team_of_slot.max()) + 1
-        team_earned = torch.zeros(self.num_worlds, teams, device=self.device).index_add_(1, self.team_of_slot, earned)
-        teammates_earned = team_earned[:, self.team_of_slot] - earned
+        teams = self.team_of_slot.shape[1]  # ids never exceed the slot count
+        team_earned = torch.zeros(self.num_worlds, teams, device=self.device).scatter_add_(1, self.team_of_slot, earned)
+        teammates_earned = team_earned.gather(1, self.team_of_slot) - earned
         friendly_kills = self._credit_to_killers(events, friendly.float())
         return earned + config.team_kill_share * teammates_earned - config.friendly_fire_penalty * friendly_kills
 

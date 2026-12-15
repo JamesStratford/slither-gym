@@ -22,7 +22,8 @@ def test_teams_group_consecutive_learners_then_opponents_and_bots_play_alone():
 
 
 def team_env(team_size: int = 2) -> SelfPlayArena:
-    arena = small_arena_config(num_worlds=1, snakes_per_world=5, learner_snakes_per_world=4, team_size=team_size)
+    arena = small_arena_config(num_worlds=1, snakes_per_world=5, learner_snakes_per_world=4, team_size=team_size,
+                               team_world_share=1.0)
     env = SelfPlayArena(TrainConfig(arena=arena, observation=ObservationConfig(grid_size=32)))
     env.reset()
     return env
@@ -102,4 +103,17 @@ def test_training_runs_in_team_mode(tmp_path):
     trainer = PPOTrainer(config, tmp_path, torch.device("cpu"), compile=False)
     trainer.train()
     assert trainer.update == trainer.num_updates
-    assert trainer.env.team_of_slot.tolist() == [0, 0, 1, 2, 3]
+    assert trainer.env.team_of_slot.tolist() == [[0, 0, 1, 2, 3], [0, 1, 2, 3, 4]]  # one teamed world, one solo
+
+
+
+def test_a_share_of_worlds_play_in_teams_and_the_rest_solo():
+    from slither_gym.env import world_teams
+
+    arena = small_arena_config(num_worlds=4, snakes_per_world=5, learner_snakes_per_world=4, team_size=2,
+                               team_world_share=0.5)
+    teams = world_teams(arena)
+    assert teams[:2].tolist() == [[0, 0, 1, 1, 2]] * 2
+    assert teams[2:].tolist() == [[0, 1, 2, 3, 4]] * 2
+    assert (world_teams(small_arena_config(num_worlds=4, team_size=1)) == world_teams(
+        small_arena_config(num_worlds=4, team_size=1, team_world_share=1.0))).all()  # no teams at size 1

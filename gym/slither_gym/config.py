@@ -73,6 +73,9 @@ class ArenaConfig:
     # Teammates see each other, share kill rewards and the credit for traps they close together;
     # they can still crash into each other, which costs the one who caused it.
     team_size: int = 1
+    # With teams, the share of worlds that play in them; the rest play solo, so the policy
+    # stays as strong alone as with teammates.
+    team_world_share: float = 0.5
 
     @property
     def bot_snakes_per_world(self) -> int:
