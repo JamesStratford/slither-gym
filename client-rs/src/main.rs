@@ -58,9 +58,11 @@ struct Arguments {
     /// (each client prints its pid at startup), and keep following it when it moves.
     #[arg(long, value_name = "PID", requires = "browser", conflicts_with_all = ["server", "direct"])]
     join_on_pid: Option<u32>,
-    /// Where the browser userscript connects (ignored with `--direct`).
-    #[arg(long, default_value = "127.0.0.1:10044")]
-    relay: SocketAddr,
+    /// Where the relay listens for the browser (ignored with `--direct`). Defaults to 127.0.0.1:10044,
+    /// where a hand-installed userscript connects; with `--browser` a free port is picked instead,
+    /// since the launched browser is told where, so several clients can run side by side.
+    #[arg(long)]
+    relay: Option<SocketAddr>,
     /// Steer by the policy bridge at this URL (`uv run slither-bridge`), e.g. ws://127.0.0.1:10043.
     /// Without it the window steers by mouse, and headless mode only watches.
     #[arg(long)]
@@ -83,8 +85,9 @@ fn main() -> anyhow::Result<()> {
 
     let shared = Arc::new(Shared::default());
     let (steering, _) = watch::channel(None::<Steering>);
+    let relay = arguments.relay.unwrap_or(if arguments.browser { ANY_FREE_RELAY_PORT } else { USERSCRIPT_RELAY });
     let connection = Connection {
-        relay: arguments.relay,
+        relay,
         policy: arguments.policy.clone(),
         direct: arguments.direct.then(|| direct::Join {
             nick: arguments.nick.clone(),
@@ -95,7 +98,7 @@ fn main() -> anyhow::Result<()> {
             chrome_path: arguments.chrome.clone(),
             headless: !arguments.show_browser,
             nick: arguments.nick.clone(),
-            relay: arguments.relay,
+            relay, // replaced by the address actually bound, once the relay is listening
             server: arguments.server,
         }),
         join_on_pid: arguments.join_on_pid,
@@ -181,6 +184,11 @@ async fn wait_for_interrupt() {
     ctrl_c.await;
 }
 
+/// Where a hand-installed `userscript/relay.user.js` connects.
+const USERSCRIPT_RELAY: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 10044);
+/// Any free local port; a browser launched by `--browser` is told the one picked.
+const ANY_FREE_RELAY_PORT: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 0);
+
 /// How this client reaches the game: through the relay (fed by a browser it launches or one driven
 /// by hand), or directly; who steers; and whose server to follow.
 struct Connection {
@@ -201,8 +209,10 @@ async fn run_network(connection: Connection, shared: Arc<Shared>, steering: watc
     if let Some(join) = connection.direct {
         return direct::run(join, shared, steering_updates).await;
     }
+    let listener = relay::listen(connection.relay).await?;
     let (server_to_follow, server) = watch::channel(None);
     if let Some(mut options) = connection.browser {
+        options.relay = listener.local_addr()?;
         if let Some(pid) = connection.join_on_pid {
             let initial = presence::wait_for(pid).await;
             eprintln!("join-on-pid: joining client {pid}'s server {initial}");
@@ -212,7 +222,7 @@ async fn run_network(connection: Connection, shared: Arc<Shared>, steering: watc
         }
         tokio::spawn(browser::run(options));
     }
-    relay::serve_browser(connection.relay, shared, relay::ToBrowser { steering: steering_updates, server }).await
+    relay::serve_browser(listener, shared, relay::ToBrowser { steering: steering_updates, server }).await
 }
 
 /// A snake colour 0..=8, as the official client picks when the player has not chosen one.
