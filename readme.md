@@ -82,7 +82,9 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   kill pays each other teammate `team_kill_share` (half) of it; killing a teammate costs
   `friendly_fire_penalty` instead of paying a bonus. Teammates' bodies don't count as a trap,
   and a trap closed by several teammates credits each of them with the whole team's share.
-  Not yet in the gauntlet or the bridge.
+  Only `--arena.team_world_share` of the worlds (half by default) play in teams; the rest
+  play solo, so the policy stays as strong alone as with teammates. Not yet in the gauntlet
+  or the bridge.
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from the league) and scripted bots. The league keeps recent snapshots (one per
   25 updates) and an archive across the whole run (one per 250); worlds are split into four
