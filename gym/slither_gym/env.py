@@ -28,6 +28,7 @@ STRAIGHT_ACTION = TURN_OFFSETS.index(0.0)
 
 
 PREVIOUS_ACTION_SIZE = NUM_TURNS + 1  # turn one-hot, boost
+GIANT_RATIO = 5.0  # a kill counts as a giant kill when the victim was at least this much bigger
 
 
 def scalar_layout(config: ObservationConfig) -> list[tuple[str, int]]:
@@ -117,6 +118,8 @@ class SelfPlayArena:
         arena_config = config.arena
         if arena_config.bot_snakes_per_world < 0:
             raise ValueError("learner + opponent snakes exceed snakes_per_world")
+        if arena_config.behemoths_per_world > arena_config.bot_snakes_per_world:
+            raise ValueError("behemoths are bots: there aren't enough bot slots for them")
         self.config = arena_config
         self.reward_config = config.reward
         self.discount = config.ppo.gamma
@@ -154,6 +157,7 @@ class SelfPlayArena:
                                      or (config.reward.cohesion_reward and arena_config.team_size > 1))
         self.trap_tally = torch.zeros(3, device=self.device)  # learner-decisions: all, trapped, trapping
         self.friendly_kills = torch.zeros((), device=self.device)  # teammates killed by learners
+        self.giant_kills = torch.zeros((), device=self.device)  # snakes 5x their size killed by learners
         self.plays_in_teams = arena_config.team_size > 1
         self.team_tally = torch.zeros(3, device=self.device)  # teamed learner-decisions, distance sum, within
         self.life = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, dtype=torch.long,
@@ -213,6 +217,7 @@ class SelfPlayArena:
 
         reward = self._reward(events)
         self.friendly_kills += self._friendly_kills_by_learners(events)
+        self.giant_kills += self._giant_kills_by_learners(events)
         self.life_steps += 1
         self.life_kills += events.kills
         self.life_prey_score += self._credit_to_killers(events, events.score_at_death)
@@ -310,6 +315,17 @@ class SelfPlayArena:
         death_penalty = config.death_base + config.death_per_log_score * self._log_size(events.score_at_death)
         return reward - death_penalty * events.died
 
+    def _size_upset(self, events: DecisionEvents) -> torch.Tensor:
+        """(B, S) for each killed snake, ln(its score / its killer's score) when it was the bigger."""
+        killer_score = self.arena.score.gather(1, events.killed_by.clamp_min(0)).clamp_min(self.config.start_score)
+        upset = torch.log(events.score_at_death.clamp_min(1.0) / killer_score).clamp_min(0.0)
+        return upset * (events.died & (events.killed_by >= 0))
+
+    def _giant_kills_by_learners(self, events: DecisionEvents) -> torch.Tensor:
+        """Kills by learners of snakes at least GIANT_RATIO times their size."""
+        giant = self._size_upset(events) >= math.log(GIANT_RATIO)
+        return (giant & (events.killed_by < self.num_learners)).sum()
+
     def _friendly(self, events: DecisionEvents) -> torch.Tensor:
         """(B, S) snakes that died to a teammate this decision."""
         killer_team = self.team_of_slot.gather(1, events.killed_by.clamp_min(0))
@@ -324,6 +340,7 @@ class SelfPlayArena:
         config = self.reward_config
         friendly = self._friendly(events)
         worth = config.kill_bonus + config.kill_bonus_per_log_victim_score * self._log_size(events.score_at_death)
+        worth = worth + config.giant_kill_bonus * self._size_upset(events)
         earned = self._credit_to_killers(events, worth * ~friendly)  # (B, S) by killer
         near = self._teammates_within(config.assist_radius).float()  # (B, M, K): M near teammate K
         teammates = self._teammates().float()

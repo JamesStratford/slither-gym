@@ -11,7 +11,7 @@ def small_arena_config(**overrides) -> ArenaConfig:
     defaults = dict(
         num_worlds=2, snakes_per_world=3, learner_snakes_per_world=2, opponent_snakes_per_world=0,
         max_segments=64, natural_food_slots=16, dynamic_food_slots=256,
-        arena_radius_range=(5000.0, 5000.0), big_spawn_prob=0.0, sticky_action_prob=0.0,
+        arena_radius_range=(5000.0, 5000.0), big_spawn_prob=0.0, sticky_action_prob=0.0, behemoths_per_world=0,
     )
     defaults.update(overrides)
     return ArenaConfig(**defaults)

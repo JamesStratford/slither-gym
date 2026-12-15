@@ -255,9 +255,9 @@ def _choose_actions(contestant: Contestant, encoder: ObservationEncoder, snapsho
 def _match_config(policy_snakes: int, settings: GauntletSettings) -> TrainConfig:
     """Default game and arena rules, so results don't depend on how each checkpoint was trained."""
     config = TrainConfig()
-    # No action delay: the yardstick stays the same as for checkpoints trained before it existed.
+    # No action delay or behemoths: the yardstick stays the same as for checkpoints trained before them.
     arena = replace(config.arena, num_worlds=settings.worlds, learner_snakes_per_world=policy_snakes,
-                    opponent_snakes_per_world=0, action_delay_max=0, team_size=settings.team_size,
+                    opponent_snakes_per_world=0, action_delay_max=0, behemoths_per_world=0, team_size=settings.team_size,
                     team_world_share=1.0)
     return replace(config, arena=arena)
 

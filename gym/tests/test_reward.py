@@ -37,6 +37,7 @@ def kill(events: DecisionEvents, killer: int, victim: int, victim_score: float) 
 
 def test_killing_a_big_snake_pays_more_than_a_small_one():
     env = make_env()
+    env.arena.score[0, 0] = 1000.0  # as big as its victim: no giant-kill bonus here
     events = quiet_events(env)
     kill(events, killer=0, victim=2, victim_score=1000.0)
     kill(events, killer=1, victim=3, victim_score=10.0)
@@ -131,3 +132,27 @@ def test_slots_that_are_not_deciding_keep_steering_at_their_last_target():
     if alive:
         assert env.held_target[0, 0].item() == pytest.approx(first_target[0, 0].item())
     assert env.held_target[0, 1].item() == pytest.approx(env.arena.heading[0, 1].item(), abs=0.5)
+
+
+def test_a_small_snake_killing_a_giant_earns_a_big_bonus():
+    env = make_env()
+    env.arena.score[0, 0] = 50.0  # the small killer
+    env.arena.score[0, 1] = 5000.0  # a big killer
+    events = quiet_events(env)
+    kill(events, killer=0, victim=2, victim_score=5000.0)
+    kill(events, killer=1, victim=3, victim_score=5000.0)
+    reward = env._reward(events)[0]
+    upset = REWARD.giant_kill_bonus * math.log(5000.0 / 50.0)
+    assert reward[0].item() - reward[1].item() == pytest.approx(upset, rel=1e-4)  # same victim size, 100x upset
+    assert env._giant_kills_by_learners(events).item() == 1  # only the small killer's counts as a giant kill
+
+
+def test_behemoth_slots_always_spawn_huge():
+    from slither_gym.config import ArenaConfig
+    from slither_gym.sim import Arena
+
+    arena = Arena(small_arena_config(num_worlds=8, snakes_per_world=4, behemoths_per_world=1))
+    arena.reset()
+    low, high = arena.config.behemoth_score_range
+    assert ((arena.score[:, 3] >= low) & (arena.score[:, 3] <= high)).all()
+    assert (arena.score[:, :3] < low).all()
