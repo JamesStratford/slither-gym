@@ -74,6 +74,9 @@ pub fn close_launched() {
 
 /// Keep a Chrome attached and playing, relaunching it if it exits or the DevTools link drops.
 pub async fn run(options: Options) -> anyhow::Result<()> {
+    if let Err(error) = take_browsers_down_with_this_process() {
+        eprintln!("browser: {error:#}; a browser may outlive this client if it is killed");
+    }
     loop {
         if let Err(error) = launch_and_inject(&options).await {
             eprintln!("browser: {error:#}");
@@ -95,6 +98,50 @@ async fn launch_and_inject(options: &Options) -> anyhow::Result<()> {
     LAUNCHED.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).retain(|&launched| launched != pid);
     kill_process_tree(pid);
     result
+}
+
+/// Make Windows kill every browser this client launches as soon as the client ends, however it ends.
+/// `close_launched` only runs on a tidy exit; closing the window, `taskkill /F` or a crash skip it.
+/// So this process joins a job that kills its members when its last handle closes, and every Chrome
+/// started afterwards (with its renderers) inherits the job. The handle is deliberately never closed:
+/// the process exiting closes it.
+#[cfg(target_os = "windows")]
+fn take_browsers_down_with_this_process() -> anyhow::Result<()> {
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    // SAFETY: plain Win32 calls on a job handle this function owns and a zeroed, correctly sized
+    // limit structure; the current-process pseudo handle needs no closing.
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            bail!("could not create a job object: {}", std::io::Error::last_os_error());
+        }
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let limits_set = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            std::ptr::from_ref(&limits).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if limits_set == 0 {
+            bail!("could not set the job to kill on close: {}", std::io::Error::last_os_error());
+        }
+        if AssignProcessToJobObject(job, GetCurrentProcess()) == 0 {
+            bail!("could not join the job object: {}", std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// Elsewhere `kill_on_drop` and `close_launched` are the only cleanup.
+#[cfg(not(target_os = "windows"))]
+fn take_browsers_down_with_this_process() -> anyhow::Result<()> {
+    Ok(())
 }
 
 /// Kill a browser and the renderer processes it started. A browser that has already exited is fine,
