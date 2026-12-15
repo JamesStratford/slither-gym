@@ -53,7 +53,7 @@ class ActorCritic(nn.Module):
 
     def __init__(self, grid_size: int, input_channels: int, stage_channels=(32, 64, 64), hidden_size: int = 512,
                  memory_size: int = 0, scalar_size: int = NUM_SCALARS, blocks_per_stage: int = 2,
-                 prediction_cells: int = 0):
+                 prediction_grid: int = 0):
         super().__init__()
         self.grid_size = grid_size
         self.memory_size = memory_size
@@ -78,7 +78,7 @@ class ActorCritic(nn.Module):
             nn.init.zeros_(self.memory_out.weight)
             nn.init.zeros_(self.memory_out.bias)
         # Auxiliary output, trained but never acted on: where other snakes' heads will be.
-        self.prediction_head = nn.Linear(hidden_size, prediction_cells) if prediction_cells else None
+        self.prediction_decoder = PredictionDecoder(hidden_size, prediction_grid) if prediction_grid else None
 
     def _init_heads(self) -> None:
         for head, gain in ((self.turn_head, 0.01), (self.boost_head, 0.01), (self.value_head, 1.0)):
@@ -131,8 +131,8 @@ class ActorCritic(nn.Module):
         log_prob = turn_dist.log_prob(flat_actions[:, 0]) + boost_dist.log_prob(flat_actions[:, 1])
         entropy = turn_dist.entropy() + boost_dist.entropy()
         predicted = None
-        if self.prediction_head is not None:
-            predicted = self.prediction_head(features).float().view(steps, snakes, -1)
+        if self.prediction_decoder is not None:
+            predicted = self.prediction_decoder(features).float().view(steps, snakes, -1)
         return log_prob.view(steps, snakes), entropy.view(steps, snakes), value.view(steps, snakes), predicted
 
     def _features(self, grid: torch.Tensor, scalars: torch.Tensor) -> torch.Tensor:
@@ -157,6 +157,28 @@ class ActorCritic(nn.Module):
     def _heads(self, features: torch.Tensor):
         return (self.turn_head(features).float(), self.boost_head(features).float(),
                 self.value_head(features).squeeze(-1).float())
+
+
+class PredictionDecoder(nn.Module):
+    """Features -> a grid x grid map of logits, drawn by upsampling a coarse map so neighbouring
+    cells share structure (a head is near where it was heading), which a single linear layer
+    mapping straight to every cell couldn't learn."""
+
+    def __init__(self, hidden_size: int, grid: int, channels: int = 64):
+        super().__init__()
+        self.coarse = grid // 4
+        self.channels = channels
+        self.project = nn.Linear(hidden_size, channels * self.coarse**2)
+        self.decode = nn.Sequential(
+            nn.ReLU(), nn.Upsample(scale_factor=2), nn.Conv2d(channels, channels // 2, 3, padding=1),
+            nn.ReLU(), nn.Upsample(scale_factor=2), nn.Conv2d(channels // 2, 1, 3, padding=1),
+        )
+        with torch.no_grad():  # start near the rate heads actually occupy cells (about 1%)
+            self.decode[-1].bias.fill_(-4.6)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        coarse = self.project(features).view(-1, self.channels, self.coarse, self.coarse)
+        return self.decode(coarse).flatten(1)
 
 
 def forget(memory: Memory | None, mask: torch.Tensor) -> Memory | None:

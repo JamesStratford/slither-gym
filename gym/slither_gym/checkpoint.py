@@ -14,6 +14,16 @@ from slither_gym import prediction
 from slither_gym.network import ActorCritic
 from slither_gym.observation import channel_names, num_views, observation_channels
 
+# Layers that were replaced: saved weights for them are dropped on loading, and the layers
+# replacing them start fresh. Only auxiliary outputs, which play never uses, are listed here.
+OBSOLETE_LAYERS = ("prediction_head.",)
+AUXILIARY_LAYERS = ("prediction_decoder.",)  # trained alongside the policy, never used to act
+
+
+def without_obsolete_layers(state: dict) -> dict:
+    return {key: value for key, value in state.items() if not key.startswith(OBSOLETE_LAYERS)}
+
+
 # The weights whose input width depends on the observation.
 INPUT_WEIGHT = "cnn.0.conv.weight"
 SCALAR_WEIGHT = "scalar_encoder.0.weight"
@@ -55,7 +65,7 @@ def build_policy(config: TrainConfig) -> ActorCritic:
     return ActorCritic(config.observation.grid_size, observation_channels(config.observation),
                        memory_size=config.network.memory_size, scalar_size=scalar_count(config.observation),
                        blocks_per_stage=config.network.blocks_per_stage,
-                       prediction_cells=prediction.CELLS if config.network.opponent_prediction else 0)
+                       prediction_grid=prediction.GRID if config.network.opponent_prediction else 0)
 
 
 def input_widenings(saved: ObservationConfig, wanted: ObservationConfig) -> dict[str, tuple[list[int], int]]:
@@ -109,6 +119,9 @@ def load_policy(path: str | Path, device: torch.device | str) -> tuple[ActorCrit
     checkpoint = torch.load(path, map_location=device, weights_only=False)
     config = config_from_dict(checkpoint["config"])
     policy = build_policy(config).to(device)
-    policy.load_state_dict(checkpoint["model"])
+    # Replaced auxiliary layers are skipped, and their replacements left fresh: play never uses them.
+    missing, unexpected = policy.load_state_dict(without_obsolete_layers(checkpoint["model"]), strict=False)
+    if unexpected or any(not key.startswith(AUXILIARY_LAYERS) for key in missing):
+        raise RuntimeError(f"checkpoint doesn't fit its own config: missing {missing}, unexpected {unexpected}")
     policy.eval()
     return policy, config

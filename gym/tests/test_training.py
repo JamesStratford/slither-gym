@@ -385,3 +385,31 @@ def test_resuming_with_a_grown_network_keeps_the_league_and_exploiter(tmp_path):
                                    old_policy(*inputs_of(observation, old.observation, new.observation))[:3]):
             assert torch.allclose(grown, original, atol=1e-5)  # the grown snapshot plays as it did
     resumed.train()
+
+
+
+def test_checkpoints_with_the_replaced_prediction_layer_still_load(tmp_path):
+    trainer = PPOTrainer(tiny_config(), tmp_path, torch.device("cpu"), compile=False)
+    trainer.train()
+    path = tmp_path / "checkpoints" / "latest.pt"
+    checkpoint = torch.load(path, weights_only=False)
+    names = list(checkpoint["model"])
+    # Rewrite it as a checkpoint from before the decoder: a linear prediction head, last.
+    old_model = {key: value for key, value in checkpoint["model"].items() if not key.startswith("prediction_decoder.")}
+    old_model["prediction_head.weight"], old_model["prediction_head.bias"] = torch.zeros(256, 512), torch.zeros(256)
+    kept = [index for index, name in enumerate(names) if not name.startswith("prediction_decoder.")]
+    old_state = {position: checkpoint["optimizer"]["state"][index] for position, index in enumerate(kept)}
+    old_state[len(kept)] = {"step": torch.tensor(1.0), "exp_avg": torch.zeros(256, 512), "exp_avg_sq": torch.zeros(256, 512)}
+    old_state[len(kept) + 1] = {"step": torch.tensor(1.0), "exp_avg": torch.zeros(256), "exp_avg_sq": torch.zeros(256)}
+    checkpoint["model"], checkpoint["optimizer"]["state"] = old_model, old_state
+    checkpoint["optimizer"]["param_groups"][0]["params"] = list(range(len(old_model)))
+    torch.save(checkpoint, path)
+
+    policy, _ = load_policy(path, "cpu")  # play: the old head is skipped
+    assert policy.prediction_decoder is not None
+    resumed = PPOTrainer(tiny_config(), tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(path)  # training: the decoder starts fresh, everything else carries on
+    for name, parameter in resumed.policy.named_parameters():
+        has_state = parameter in resumed.optimizer.state
+        assert has_state != name.startswith("prediction_decoder."), name  # only the decoder starts afresh
+    resumed.train()
