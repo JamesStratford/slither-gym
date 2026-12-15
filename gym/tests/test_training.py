@@ -3,7 +3,7 @@ from dataclasses import replace
 import torch
 
 from slither_gym.checkpoint import load_policy
-from slither_gym.config import NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
+from slither_gym.config import ExploiterConfig, NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
 from slither_gym.env import NUM_TURNS, STRAIGHT_ACTION, SelfPlayArena
 from slither_gym.observation import NUM_SCALARS
 from slither_gym.sim import BORDER, DecisionEvents
@@ -19,6 +19,7 @@ def tiny_config() -> TrainConfig:
         ppo=PPOConfig(total_steps=4 * 8 * 4, rollout_length=8, epochs=2, minibatch_size=16,
                       snapshot_interval=1, opponent_refresh_interval=1, checkpoint_interval=2,
                       archive_interval=2, opponent_groups=2),
+        exploiter=ExploiterConfig(worlds=0),
     )
 
 
@@ -256,3 +257,61 @@ def test_growing_the_network_keeps_the_trained_policy_and_its_optimizer_state(tm
         elif state:
             assert state["exp_avg_sq"].shape == parameter.shape, name
     grown.train()
+
+
+
+def with_exploiter(config: TrainConfig, **settings) -> TrainConfig:
+    exploiter = ExploiterConfig(worlds=2, learner_snakes_per_world=1, opponent_snakes_per_world=2, **settings)
+    return replace(config, exploiter=exploiter)
+
+
+def test_exploiter_trains_against_the_current_main_policy(tmp_path):
+    torch.manual_seed(0)
+    trainer = PPOTrainer(with_exploiter(tiny_config(), min_updates=100), tmp_path, torch.device("cpu"), compile=False)
+    trainer.train()
+    exploiter = trainer.exploiter.exploiter
+    assert exploiter.update == trainer.update == 4
+    target = exploiter.league.recent[-1]
+    assert target.update == trainer.update  # refreshing every update, it targets the latest main policy
+    for main, targeted in zip(trainer.policy.state_dict().values(), target.weights.values()):
+        assert torch.equal(main.cpu(), targeted)
+    assert not any(torch.equal(a, b) for a, b in zip(exploiter.policy.parameters(), trainer.policy.parameters())
+                   if a.abs().sum() > 0)  # it has trained away from the main policy
+    assert (tmp_path / "checkpoints" / "exploiter.pt").exists()
+
+
+def test_a_winning_exploiter_graduates_into_the_main_league(tmp_path):
+    trainer = PPOTrainer(with_exploiter(tiny_config(), min_updates=1, max_updates=3), tmp_path,
+                         torch.device("cpu"), compile=False)
+    program = trainer.exploiter
+    program.win_rate = 0.9
+    program.exploiter.run_update = lambda: {"league/win_rate": 0.9}
+    program.step()
+    assert len(trainer.league.exploiters) == 1 and program.graduated == 1
+    assert program.generation == 2 and program.age == 0  # restarted from the main policy
+    for main, restarted in zip(trainer.policy.parameters(), program.exploiter.policy.parameters()):
+        assert torch.equal(main, restarted)
+
+
+def test_a_losing_exploiter_retires_without_joining_the_league(tmp_path):
+    trainer = PPOTrainer(with_exploiter(tiny_config(), min_updates=1, max_updates=2), tmp_path,
+                         torch.device("cpu"), compile=False)
+    program = trainer.exploiter
+    program.exploiter.run_update = lambda: {"league/win_rate": 0.2}
+    program.step()
+    program.step()
+    assert trainer.league.exploiters == [] and program.generation == 2
+
+
+def test_the_exploiter_is_saved_and_restored_with_the_run(tmp_path):
+    config = with_exploiter(tiny_config(), min_updates=100)
+    first = PPOTrainer(config, tmp_path, torch.device("cpu"), compile=False)
+    first.train()
+    longer = replace(config, ppo=replace(config.ppo, total_steps=config.ppo.total_steps * 2))
+    resumed = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
+    resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
+    assert resumed.exploiter.exploiter.update == first.exploiter.exploiter.update
+    assert resumed.exploiter.age == first.exploiter.age
+    for saved, restored in zip(first.exploiter.exploiter.policy.parameters(),
+                               resumed.exploiter.exploiter.policy.parameters()):
+        assert torch.equal(saved, restored)

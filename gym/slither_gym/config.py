@@ -167,6 +167,25 @@ class PPOConfig:
 
 
 @dataclass
+class ExploiterConfig:
+    """A second policy trained only to beat the main one, so the main one meets its weaknesses.
+
+    It plays its own worlds against a frozen copy of the current main policy. Once it beats
+    the main policy often enough, its snapshot joins the main policy's league (where the
+    prioritised picks favour it until the main policy learns to beat it) and it restarts from
+    the main policy's current weights to look for the next weakness.
+    """
+
+    worlds: int = 36  # 0 turns exploiters off
+    learner_snakes_per_world: int = 6
+    opponent_snakes_per_world: int = 6  # all play the frozen main policy
+    graduation_win_rate: float = 0.6  # share of kills between it and the main policy
+    min_updates: int = 150  # before it can graduate
+    max_updates: int = 600  # then it restarts, graduating only if it beat the main policy
+    kept: int = 8  # exploiter snapshots in the main league
+
+
+@dataclass
 class TrainConfig:
     game: GameConstants = field(default_factory=GameConstants)
     arena: ArenaConfig = field(default_factory=ArenaConfig)
@@ -174,3 +193,4 @@ class TrainConfig:
     network: NetworkConfig = field(default_factory=NetworkConfig)
     reward: RewardConfig = field(default_factory=RewardConfig)
     ppo: PPOConfig = field(default_factory=PPOConfig)
+    exploiter: ExploiterConfig = field(default_factory=ExploiterConfig)

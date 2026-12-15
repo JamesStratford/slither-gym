@@ -3,8 +3,9 @@
 Self-play against only the latest few snapshots lets a policy forget how to beat styles it
 beat before, and progress turns into cycling. The league keeps two kinds of snapshot:
 
-    recent   one every `snapshot_interval` updates, the last `opponent_pool_size` of them
-    archive  one every `archive_interval` updates across the whole run
+    recent     one every `snapshot_interval` updates, the last `opponent_pool_size` of them
+    archive    one every `archive_interval` updates across the whole run
+    exploiters snapshots of exploiters that beat the main policy (see exploiters.py)
 
 Opponents are picked by prioritised fictitious self-play (as in AlphaStar): mostly the
 snapshots the learner beats least often, weighted (1 - win rate)^2, plus a share drawn
@@ -54,18 +55,24 @@ class OpponentLeague:
     settings: PPOConfig
     recent: list[Snapshot] = field(default_factory=list)
     archive: list[Snapshot] = field(default_factory=list)
+    exploiters: list[Snapshot] = field(default_factory=list)
 
     @property
     def snapshots(self) -> list[Snapshot]:
         """Every distinct snapshot: a recent one can also be in the archive."""
         recent_ids = {id(snapshot) for snapshot in self.recent}
-        return self.recent + [snapshot for snapshot in self.archive if id(snapshot) not in recent_ids]
+        archived = [snapshot for snapshot in self.archive if id(snapshot) not in recent_ids]
+        return self.recent + archived + self.exploiters
 
     def add(self, policy: nn.Module, update: int) -> None:
         snapshot = Snapshot({key: value.detach().cpu().clone() for key, value in policy.state_dict().items()}, update)
         self.recent = (self.recent + [snapshot])[-self.settings.opponent_pool_size:]
         if not self.archive or update - self.archive[-1].update >= self.settings.archive_interval:
             self.archive = (self.archive + [snapshot])[-self.settings.archive_size:]
+
+    def add_exploiter(self, policy: nn.Module, update: int, capacity: int) -> None:
+        snapshot = Snapshot({key: value.detach().cpu().clone() for key, value in policy.state_dict().items()}, update)
+        self.exploiters = (self.exploiters + [snapshot])[-capacity:]
 
     def pick(self, rng: random.Random) -> Snapshot:
         if not self.recent:
@@ -83,12 +90,14 @@ class OpponentLeague:
             "snapshots": [vars(snapshot).copy() for snapshot in snapshots],
             "recent": [index[id(snapshot)] for snapshot in self.recent],
             "archive": [index[id(snapshot)] for snapshot in self.archive],
+            "exploiters": [index[id(snapshot)] for snapshot in self.exploiters],
         }
 
     def load_state_dict(self, state: dict) -> None:
         snapshots = [Snapshot(**saved) for saved in state["snapshots"]]
         self.recent = [snapshots[position] for position in state["recent"]]
         self.archive = [snapshots[position] for position in state["archive"]]
+        self.exploiters = [snapshots[position] for position in state.get("exploiters", [])]
 
     def fits(self, policy: nn.Module) -> bool:
         """Whether every snapshot can load into `policy` (same architecture)."""

@@ -74,7 +74,11 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   25 updates) and an archive across the whole run (one per 250); worlds are split into four
   groups that each play a different snapshot, chosen mostly by how often it still beats the
   learner (prioritised fictitious self-play). It's saved as `checkpoints/league.pt`, so it
-  survives restarts. Each bot gets a random personality when
+  survives restarts. Exploiters (`--exploiter.*`, 36 worlds by default) are second policies
+  trained only to beat the main one: each starts from the main policy's weights and plays its
+  own worlds against a frozen copy of it. One that wins 60% of the kills between them joins the
+  league, where it's picked often until the main policy learns to beat it, and the next
+  exploiter starts from the main policy's new weights. Saved as `checkpoints/exploiter.pt`. Each bot gets a random personality when
   it spawns: a strategy plus randomised caution and boldness. Strategies
   (`--arena.bot_strategy_weights`):
   - **forager**: eats the best food nearby
@@ -184,6 +188,7 @@ gym/
     train.py        PPO trainer
     league.py       opponent league: recent and archived snapshots, prioritised picks
     opponents.py    plays the opponent slots, one snapshot per group of worlds
+    exploiters.py   policies trained to beat the main one, graduating into its league
     watch.py        pygame viewer
     bridge.py       websocket server for the real game
     gauntlet.py     checkpoint evaluation and Elo
