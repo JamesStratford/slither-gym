@@ -5,7 +5,7 @@ import torch
 
 from slither_gym.config import ObservationConfig, RewardConfig, TrainConfig
 from slither_gym.env import SelfPlayArena, team_ids
-from slither_gym.observation import ObservationEncoder
+from slither_gym.observation import TEAMMATE_FAR_VIEWS, ObservationEncoder
 from slither_gym.sim import NOT_KILLED, DecisionEvents
 
 from conftest import place_snake, small_arena_config
@@ -90,7 +90,9 @@ def test_teammates_are_marked_and_known_out_of_view():
 
     layout_start = scalars.shape[-1] - 12  # the teammate scalars come last from the encoder
     first = scalars[0, 1, layout_start:layout_start + 6]
-    assert first[0] == 1.0 and first[1] == 1.0  # slot 2 knows of slot 3, beyond 4 view radii
+    assert first[0] == 1.0  # slot 2 knows of slot 3, far out of view
+    views_away = 4000.0 / env.encoder.config.view_radius
+    assert first[1].item() == pytest.approx(math.log1p(views_away) / math.log1p(TEAMMATE_FAR_VIEWS), abs=0.02)
     assert first[2].item() == pytest.approx(-1.0, abs=0.05)  # straight to its right (bearing -90 degrees)
 
 
@@ -134,3 +136,18 @@ def test_a_share_of_worlds_play_in_teams_and_the_rest_solo():
     assert teams[2:].tolist() == [[0, 1, 2, 3, 4]] * 2
     assert (world_teams(small_arena_config(num_worlds=4, team_size=1)) == world_teams(
         small_arena_config(num_worlds=4, team_size=1, team_world_share=1.0))).all()  # no teams at size 1
+
+
+
+def test_regrouping_pays_from_across_the_arena():
+    env = team_env()
+    place_snake(env.arena, 0, 2, (0.0, 3000.0), heading=0.0)
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    potentials = []
+    for apart in (4000.0, 2000.0, 500.0):
+        place_snake(env.arena, 0, 1, (apart, 0.0), heading=0.0)
+        potentials.append(env._regroup_potential()[0, 0].item())
+    assert potentials[0] < potentials[1] < potentials[2] < 0.0  # every step closer pays, from far out
+    assert potentials[0] == pytest.approx(-REWARD.regroup_reward * 4000.0 / REWARD.regroup_range)
+    assert env._regroup_potential()[0, 4].item() == 0.0  # the bot has no team to regroup with

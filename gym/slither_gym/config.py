@@ -161,6 +161,10 @@ class RewardConfig:
     # into range and returned on leaving it, so teams learn to hunt close without huddling.
     cohesion_reward: float = 0.1
     cohesion_radius: float = 1200.0
+    # Potential-based pull towards the nearest teammate from anywhere: -`regroup_reward` times its
+    # distance as a share of `regroup_range`, so closing in from across the map pays as it happens.
+    regroup_reward: float = 0.3
+    regroup_range: float = 20000.0
     friendly_fire_penalty: float = 2.0  # for killing a teammate: more than dying costs
     alive_bonus: float = 0.0
 
@@ -218,7 +222,7 @@ class ExploiterConfig:
     worlds: int = 36  # 0 turns exploiters off
     learner_snakes_per_world: int = 6
     opponent_snakes_per_world: int = 6  # all play the frozen main policy
-    graduation_win_rate: float = 0.6  # share of kills between it and the main policy
+    graduation_win_rate: float = 0.55  # share of kills between it and the main policy
     min_updates: int = 150  # before it can graduate
     max_updates: int = 600  # then it restarts, graduating only if it beat the main policy
     kept: int = 8  # exploiter snapshots in the main league

@@ -229,7 +229,7 @@ class SelfPlayArena:
         snake that died this decision ends its life at potential 0.
         """
         potential, trapped, trapping = self._enclosure_potential(enclosure.measure(self.snapshot()))
-        potential = potential + self._cohesion_potential()
+        potential = potential + self._cohesion_potential() + self._regroup_potential()
         shaping = self.discount * potential.masked_fill(died, 0.0) - self.enclosure_potential
         self.enclosure_potential = potential
         learners = slice(0, self.num_learners)
@@ -340,6 +340,20 @@ class SelfPlayArena:
         close = ((heads[:, :, None] - heads[:, None, :]) ** 2).sum(-1) < radius**2
         alive = self.arena.alive
         return self._teammates() & close & alive[:, :, None] & alive[:, None, :]
+
+    def _regroup_potential(self) -> torch.Tensor:
+        """(B, S) from -`regroup_reward` (nearest living teammate `regroup_range` away or more) up to 0
+        (alongside it), for snakes with a living teammate: the pull that brings a team together."""
+        config = self.reward_config
+        if not config.regroup_reward:
+            return torch.zeros_like(self.enclosure_potential)
+        heads = self.arena.head_xy
+        distance = ((heads[:, :, None] - heads[:, None, :]) ** 2).sum(-1).sqrt()
+        alive = self.arena.alive
+        teammates = self._teammates() & alive[:, :, None] & alive[:, None, :]
+        nearest = distance.masked_fill(~teammates, float("inf")).amin(-1)
+        apart = (nearest / config.regroup_range).clamp(max=1.0)
+        return torch.where(teammates.any(-1), -config.regroup_reward * apart, torch.zeros_like(apart))
 
     def _cohesion_potential(self) -> torch.Tensor:
         """(B, S) `cohesion_reward` per teammate in range: a team that hunts close scores higher."""

@@ -31,6 +31,7 @@ BASE_CHANNELS = len(BASE_CHANNEL_NAMES)
 NUM_SCALARS = 8
 ENCLOSURE_SCALARS = 6
 SHOWN_TEAMMATES = 2
+TEAMMATE_FAR_VIEWS = 40.0  # about the width of the live arena, at the starting zoom
 TEAMMATE_SCALARS = 6 * SHOWN_TEAMMATES
 
 _FOOD_SATURATION = math.log1p(10.0)
@@ -258,7 +259,10 @@ def teammate_features(snapshot: Snapshot, observers: torch.Tensor, pose: "_Obser
         2, chosen[..., None].expand(-1, -1, -1, 2)) - pose.head_xy[:, :, None]
     bearing = torch.atan2(relative[..., 1], relative[..., 0]) - pose.heading[..., None]
     their_heading = snapshot.heading[:, None].expand(-1, observer_count, -1).gather(2, chosen) - pose.heading[..., None]
-    distance = (relative.norm(dim=-1) / pose.view_radius[..., None]).clamp(max=4.0) / 4.0
+    # Log-scaled out to TEAMMATE_FAR_VIEWS view radii, so a teammate across the map still reads as
+    # nearer or further, and closing in registers wherever it starts.
+    views_away = relative.norm(dim=-1) / pose.view_radius[..., None]
+    distance = (torch.log1p(views_away) / math.log1p(TEAMMATE_FAR_VIEWS)).clamp(max=1.0)
     features = torch.stack((present, distance, torch.sin(bearing), torch.cos(bearing),
                             torch.sin(their_heading), torch.cos(their_heading)), dim=-1) * present[..., None]
     features = features.flatten(2)
