@@ -4,12 +4,21 @@ import torch
 
 from slither_gym.checkpoint import build_policy, load_policy
 from slither_gym.config import ExploiterConfig, NetworkConfig, ObservationConfig, PPOConfig, TrainConfig
-from slither_gym.env import NUM_TURNS, STRAIGHT_ACTION, SelfPlayArena
-from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS
+from slither_gym.env import NUM_TURNS, STRAIGHT_ACTION, SelfPlayArena, scalar_layout
+from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS, channel_names
 from slither_gym.sim import BORDER, DecisionEvents
 from slither_gym.train import PPOTrainer
 
 from conftest import small_arena_config
+
+
+def inputs_of(observation, old: ObservationConfig, new: ObservationConfig):
+    """The parts of a `new`-layout observation an `old`-layout policy reads, found by input name."""
+    new_names, old_names = channel_names(new), channel_names(old)
+    channels = [view * len(new_names) + new_names.index(name) for view in range(2) for name in old_names]
+    new_scalars = scalar_layout(new)
+    scalars = [new_scalars.index(entry) for entry in scalar_layout(old)]
+    return observation.grid[:, channels], observation.scalars[:, scalars]
 
 
 def tiny_config() -> TrainConfig:
@@ -28,7 +37,7 @@ def test_env_step_shapes_and_episode_stats():
     env = SelfPlayArena(config)
     observation = env.reset()
     worlds, policy_slots = config.arena.num_worlds, 3
-    assert observation.grid.shape == (worlds, policy_slots, 16, 32, 32)  # coarse + fine view, 8 channels each
+    assert observation.grid.shape == (worlds, policy_slots, 18, 32, 32)  # coarse + fine view, 9 channels each
     assert observation.grid.dtype == torch.uint8
     for _ in range(20):
         actions = torch.stack((torch.randint(0, NUM_TURNS, (worlds, policy_slots)),
@@ -108,11 +117,9 @@ def test_resuming_with_motion_channels_keeps_the_trained_policy(tmp_path):
     second.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
 
     observation = second.env.reset().flatten()
-    per_view_old, per_view_new = 6, 8
-    old_channels = [view * per_view_new + kind for view in range(2) for kind in range(per_view_old)]
     with torch.no_grad():
         new_out = second.policy(observation.grid, observation.scalars)
-        old_out = old_policy(observation.grid[:, old_channels], observation.scalars)
+        old_out = old_policy(*inputs_of(observation, without_motion.observation, longer.observation))
     for new, old in zip(new_out[:3], old_out[:3]):
         assert torch.allclose(new, old, atol=1e-5)
     second.train()  # the widened optimizer state steps without shape errors
@@ -202,7 +209,7 @@ def test_previous_action_is_observed_and_cleared_at_death():
     actions[..., 0], actions[..., 1] = 2, 1
     env.advance(actions)
     scalars = env.observe().scalars
-    previous = NUM_SCALARS + ENCLOSURE_SCALARS  # the previous action comes after the enclosure inputs
+    previous = scalar_layout(tiny_config().observation).index(("previous action", 0))
     assert scalars.shape[-1] == previous + NUM_TURNS + 1
     assert scalars[0, 0, previous + 2] == 1.0 and scalars[0, 0, -1] == 1.0
     died = torch.zeros_like(env.arena.alive)
@@ -221,10 +228,9 @@ def test_resuming_with_new_inputs_keeps_the_trained_policy(tmp_path):
     resumed = PPOTrainer(longer, tmp_path / "resumed", torch.device("cpu"), compile=False)
     resumed.load_checkpoint(tmp_path / "checkpoints" / "latest.pt")
     observation = resumed.env.reset().flatten()
-    old_channels = [view * 8 + kind for view in range(2) for kind in range(6)]
     with torch.no_grad():
         new_out = resumed.policy(observation.grid, observation.scalars)[:3]
-        old_out = old_policy(observation.grid[:, old_channels], observation.scalars[:, :NUM_SCALARS])[:3]
+        old_out = old_policy(*inputs_of(observation, old_inputs.observation, longer.observation))[:3]
     for new, old in zip(new_out, old_out):
         assert torch.allclose(new, old, atol=1e-5)
     resumed.train()
@@ -247,7 +253,7 @@ def test_growing_the_network_keeps_the_trained_policy_and_its_optimizer_state(tm
     observation = grown.env.reset().flatten()
     with torch.no_grad():
         new_out = grown.policy(observation.grid, observation.scalars)[:3]
-        old_out = old_policy(observation.grid, observation.scalars[:, :NUM_SCALARS])[:3]
+        old_out = old_policy(*inputs_of(observation, shallow.observation, longer.observation))[:3]
     for new, old in zip(new_out, old_out):
         assert torch.allclose(new, old, atol=1e-5)
 
@@ -374,9 +380,8 @@ def test_resuming_with_a_grown_network_keeps_the_league_and_exploiter(tmp_path):
     old_policy, new_policy = build_policy(old), build_policy(new)
     old_policy.load_state_dict(first.league.snapshots[0].weights)
     new_policy.load_state_dict(snapshot.weights)
-    old_scalars = torch.cat((observation.scalars[:, :NUM_SCALARS], observation.scalars[:, NUM_SCALARS + ENCLOSURE_SCALARS:]), -1)
     with torch.no_grad():
         for grown, original in zip(new_policy(observation.grid, observation.scalars)[:3],
-                                   old_policy(observation.grid, old_scalars)[:3]):
+                                   old_policy(*inputs_of(observation, old.observation, new.observation))[:3]):
             assert torch.allclose(grown, original, atol=1e-5)  # the grown snapshot plays as it did
     resumed.train()

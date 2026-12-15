@@ -499,10 +499,13 @@ class PPOTrainer:
     def _trap_rates(self) -> dict[str, float]:
         """Share of learner decisions spent trapped (80%+ enclosed) and trapping someone, then reset."""
         decisions, trapped, trapping = self.env.trap_tally.tolist()
+        friendly_kills = self.env.friendly_kills.item()
         self.env.trap_tally.zero_()
-        if not decisions:
-            return {}
-        return {"rollout/trapped": trapped / decisions, "rollout/trapping": trapping / decisions}
+        self.env.friendly_kills.zero_()
+        rates = {"rollout/friendly_kills": friendly_kills}
+        if decisions:
+            rates.update({"rollout/trapped": trapped / decisions, "rollout/trapping": trapping / decisions})
+        return rates
 
     def _optimize_minibatch(self, batch: Segments):
         ppo = self.ppo

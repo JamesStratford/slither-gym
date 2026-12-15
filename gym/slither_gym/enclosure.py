@@ -4,7 +4,7 @@ Around every snake's head the circle is cut into BINS arcs. An arc is blocked by
 when any point of that snake (head or body) lies in it within reach of the head. Reach grows
 with both snakes' thickness, so a big snake coiled around another counts at the distance its
 coil actually sits. The snake's own body never counts: coiling around prey is what it does
-when it hunts.
+when it hunts. Nor do teammates' bodies: they are walls a team builds traps from, not a trap.
 
 From the blocked arcs come:
     blocked    the share of the circle blocked by anyone: 1.0 is a closed trap
@@ -32,6 +32,7 @@ class Enclosure:
     blocked: torch.Tensor  # (B, S): share of each snake's circle blocked by any other snake
     gap_angle: torch.Tensor  # (B, S): centre of the widest open arc, relative to the heading
     gap_width: torch.Tensor  # (B, S): its width as a share of the circle (0 when closed)
+    same_team: torch.Tensor  # (B, S, S): whether two slots are on the same team
 
     @property
     def trap_level(self) -> torch.Tensor:
@@ -42,6 +43,11 @@ class Enclosure:
     def shares(self) -> torch.Tensor:
         """(B, S, S) each snake j's part in snake v's enclosure, [b, v, j], summing to 1 over j."""
         return self.coverage / self.coverage.sum(-1, keepdim=True).clamp_min(1e-6)
+
+    @property
+    def team_shares(self) -> torch.Tensor:
+        """(B, S, S) the part j's whole team plays in v's enclosure: teammates share a trap's credit."""
+        return torch.einsum("bvk,bkj->bvj", self.shares, self.same_team.float())
 
 
 def trap_level(blocked: torch.Tensor) -> torch.Tensor:
@@ -58,9 +64,13 @@ def measure(snapshot: Snapshot) -> Enclosure:
     distance_sq = (relative**2).sum(-1)
     radius = snapshot.radius
     reach = REACH + REACH_PER_RADIUS * (radius[:, :, None] + radius[:, None, :])  # (B, V, J)
-    others = ~torch.eye(snakes, dtype=torch.bool, device=points.device)
+    others = ~torch.eye(snakes, dtype=torch.bool, device=points.device)[None]
+    same_team = torch.eye(snakes, dtype=torch.bool, device=points.device)[None].expand(worlds, -1, -1)
+    if snapshot.team is not None:
+        same_team = snapshot.team[:, :, None] == snapshot.team[:, None, :]
+        others = others & ~same_team
     observer_alive = snapshot.alive[:, :, None, None]
-    inside = valid[:, None] & (distance_sq < reach[..., None] ** 2) & others[None, :, :, None] & observer_alive
+    inside = valid[:, None] & (distance_sq < reach[..., None] ** 2) & others[..., None] & observer_alive
 
     angle = torch.atan2(relative[..., 1], relative[..., 0]) - snapshot.heading[:, :, None, None]
     arc = (torch.remainder(angle, 2.0 * math.pi) * (BINS / (2.0 * math.pi))).long().clamp(0, BINS - 1)
@@ -69,7 +79,7 @@ def measure(snapshot: Snapshot) -> Enclosure:
 
     blocked_arcs = occupied.amax(dim=2)  # (B, V, BINS)
     gap_angle, gap_width = _widest_gap(blocked_arcs > 0)
-    return Enclosure(occupied.mean(-1), blocked_arcs.mean(-1), gap_angle, gap_width)
+    return Enclosure(occupied.mean(-1), blocked_arcs.mean(-1), gap_angle, gap_width, same_team)
 
 
 def _widest_gap(blocked: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

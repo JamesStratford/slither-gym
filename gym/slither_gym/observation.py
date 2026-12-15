@@ -24,10 +24,14 @@ from slither_gym.config import ObservationConfig
 from slither_gym.sim import Snapshot
 
 FOOD, OTHER_BODY, OTHER_HEAD, RELATIVE_SIZE, OWN_BODY, OUTSIDE, HEADING_ALONG, HEADING_ACROSS = range(8)
-BASE_CHANNELS = 6  # per view, without the motion channels
-MOTION_CHANNELS = 2
+BASE_CHANNEL_NAMES = ("food", "other bodies", "other heads", "relative size", "own body", "outside")
+MOTION_CHANNEL_NAMES = ("heading along", "heading across")
+TEAMMATE_CHANNEL_NAME = "teammates"
+BASE_CHANNELS = len(BASE_CHANNEL_NAMES)
 NUM_SCALARS = 8
 ENCLOSURE_SCALARS = 6
+SHOWN_TEAMMATES = 2
+TEAMMATE_SCALARS = 6 * SHOWN_TEAMMATES
 
 _FOOD_SATURATION = math.log1p(10.0)
 _SCORE_NORMALIZER = math.log(10_000.0)
@@ -38,8 +42,18 @@ def num_views(config: ObservationConfig) -> int:
     return 2 if config.fine_view_radius > 0 else 1
 
 
+def channel_names(config: ObservationConfig) -> list[str]:
+    """Each view's channels, in order. Optional ones come after the base six."""
+    names = list(BASE_CHANNEL_NAMES)
+    if config.motion_channels:
+        names += MOTION_CHANNEL_NAMES
+    if config.teammates:
+        names.append(TEAMMATE_CHANNEL_NAME)
+    return names
+
+
 def channels_per_view(config: ObservationConfig) -> int:
-    return BASE_CHANNELS + (MOTION_CHANNELS if config.motion_channels else 0)
+    return len(channel_names(config))
 
 
 def observation_channels(config: ObservationConfig) -> int:
@@ -50,6 +64,8 @@ class ObservationEncoder:
     def __init__(self, config: ObservationConfig, boost_min_score: float, compile: bool = False):
         self.config = config
         self.boost_min_score = boost_min_score
+        names = channel_names(config)
+        self.teammate_channel = names.index(TEAMMATE_CHANNEL_NAME) if config.teammates else None
         self._encode = torch.compile(self._encode_eager) if compile else self._encode_eager
 
     def encode(self, snapshot: Snapshot, observers: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -78,6 +94,8 @@ class ObservationEncoder:
         scalars = self._scalars(snapshot, poses[0], observers)
         if self.config.enclosure:
             scalars = torch.cat((scalars, enclosure_features(snapshot, observers)), dim=-1)
+        if self.config.teammates:
+            scalars = torch.cat((scalars, teammate_features(snapshot, observers, poses[0])), dim=-1)
         return grid_uint8, scalars
 
     def _empty_canvas(self, pose: "_ObserverPose") -> torch.Tensor:
@@ -129,6 +147,10 @@ class ObservationEncoder:
         in_view &= valid[:, None, :]
         own = owner[None, None, :] == observers[None, :, None]
         others = in_view & ~own
+        if self.teammate_channel is not None and snapshot.team is not None:
+            teammate = snapshot.team[:, owner][:, None, :] == snapshot.team[:, observers][:, :, None]
+            self._scatter(canvas, first_channel + self.teammate_channel, cell,
+                          torch.ones_like(cell, dtype=torch.float32), others & teammate, reduce="sum")
 
         radius = snapshot.radius[:, owner] / (mechanics.BODY_RADIUS_PER_SCALE * mechanics.MAX_SCALE)
         radius = radius[:, None, :].expand_as(cell).contiguous()
@@ -218,13 +240,39 @@ def observer_frames(snapshot: Snapshot, observers: torch.Tensor, config: Observa
     return coarse.head_xy, coarse.heading, coarse.view_radius
 
 
+def teammate_features(snapshot: Snapshot, observers: torch.Tensor, pose: "_ObserverPose") -> torch.Tensor:
+    """(B, So, TEAMMATE_SCALARS): for up to two living teammates, lowest slot first, whether they
+    exist, how far (in view radii, up to 4), their bearing and their heading relative to ours.
+    Known even out of view: a team shares where its members are."""
+    worlds, observer_count = pose.heading.shape
+    snakes = snapshot.alive.shape[1]
+    if snapshot.team is None:
+        return torch.zeros(worlds, observer_count, TEAMMATE_SCALARS, device=pose.heading.device)
+    slot = torch.arange(snakes, device=observers.device)
+    teammate = ((snapshot.team[:, None, :] == snapshot.team[:, observers][:, :, None])
+                & (slot[None, None, :] != observers[None, :, None]) & snapshot.alive[:, None, :])
+    priority = teammate.float() * (snakes - slot).float()  # lowest slot first among teammates
+    chosen = priority.topk(min(SHOWN_TEAMMATES, snakes), dim=-1).indices  # (B, So, k)
+    present = teammate.gather(-1, chosen).float()
+    relative = snapshot.head_xy[:, None].expand(-1, observer_count, -1, -1).gather(
+        2, chosen[..., None].expand(-1, -1, -1, 2)) - pose.head_xy[:, :, None]
+    bearing = torch.atan2(relative[..., 1], relative[..., 0]) - pose.heading[..., None]
+    their_heading = snapshot.heading[:, None].expand(-1, observer_count, -1).gather(2, chosen) - pose.heading[..., None]
+    distance = (relative.norm(dim=-1) / pose.view_radius[..., None]).clamp(max=4.0) / 4.0
+    features = torch.stack((present, distance, torch.sin(bearing), torch.cos(bearing),
+                            torch.sin(their_heading), torch.cos(their_heading)), dim=-1) * present[..., None]
+    features = features.flatten(2)
+    missing = TEAMMATE_SCALARS - features.shape[-1]
+    return torch.nn.functional.pad(features, (0, missing)) if missing else features
+
+
 def enclosure_features(snapshot: Snapshot, observers: torch.Tensor) -> torch.Tensor:
     """(B, So, ENCLOSURE_SCALARS): how trapped each observer is and where its way out lies, then
     how tightly it holds its best-trapped victim and how many victims it is trapping."""
     measured = enclosure.measure(snapshot)
-    held = measured.shares * measured.blocked[..., None]  # (B, V, J): J's hold on V
+    held = measured.team_shares * measured.blocked[..., None]  # (B, V, J): J's team's hold on V
     held_by_observer = held[:, :, observers].transpose(1, 2)  # (B, So, V)
-    victims = (measured.shares[:, :, observers] >= enclosure.VICTIM_SHARE) & (measured.trap_level[..., None] > 0)
+    victims = (measured.team_shares[:, :, observers] >= enclosure.VICTIM_SHARE) & (measured.trap_level[..., None] > 0)
     return torch.stack((
         measured.blocked[:, observers],
         torch.sin(measured.gap_angle[:, observers]),

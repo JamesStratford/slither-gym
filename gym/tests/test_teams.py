@@ -1,0 +1,105 @@
+import math
+
+import pytest
+import torch
+
+from slither_gym.config import ObservationConfig, RewardConfig, TrainConfig
+from slither_gym.env import SelfPlayArena, team_ids
+from slither_gym.observation import ObservationEncoder
+from slither_gym.sim import NOT_KILLED, DecisionEvents
+
+from conftest import place_snake, small_arena_config
+from test_enclosure import ring, snapshot_of
+
+from slither_gym import enclosure
+
+REWARD = RewardConfig()
+
+
+def test_teams_group_consecutive_learners_then_opponents_and_bots_play_alone():
+    assert team_ids(learners=8, opponents=3, bots=5, team_size=3) == [0, 0, 0, 1, 1, 1, 2, 2, 3, 3, 3, 4, 5, 6, 7, 8]
+    assert team_ids(learners=2, opponents=1, bots=1, team_size=1) == [0, 1, 2, 3]
+
+
+def team_env(team_size: int = 2) -> SelfPlayArena:
+    arena = small_arena_config(num_worlds=1, snakes_per_world=5, learner_snakes_per_world=4, team_size=team_size)
+    env = SelfPlayArena(TrainConfig(arena=arena, observation=ObservationConfig(grid_size=32)))
+    env.reset()
+    return env
+
+
+def quiet_events(env: SelfPlayArena) -> DecisionEvents:
+    shape = env.arena.score.shape
+    return DecisionEvents(died=torch.zeros(shape, dtype=torch.bool), kills=torch.zeros(shape),
+                          score_gain=torch.zeros(shape), corpse_eaten=torch.zeros(shape),
+                          score_at_death=torch.zeros(shape), killed_by=torch.full(shape, NOT_KILLED))
+
+
+def kill(events: DecisionEvents, killer: int, victim: int, victim_score: float = 1000.0) -> None:
+    events.died[0, victim], events.score_at_death[0, victim] = True, victim_score
+    events.killed_by[0, victim] = killer
+    events.kills[0, killer] += 1
+
+
+def test_teammates_share_a_kill_and_pay_for_friendly_fire():
+    env = team_env()  # teams: slots 0+1, slots 2+3
+    worth = REWARD.kill_bonus + REWARD.kill_bonus_per_log_victim_score * math.log(1000.0 / env.config.start_score)
+
+    events = quiet_events(env)
+    kill(events, killer=0, victim=2)
+    kills = env._kill_reward(events)[0]
+    assert kills[0].item() == pytest.approx(worth)
+    assert kills[1].item() == pytest.approx(REWARD.team_kill_share * worth)  # the teammate's share
+    assert kills[3].item() == 0.0  # the victim's teammate gets nothing
+
+    events = quiet_events(env)
+    kill(events, killer=0, victim=1)
+    assert env._kill_reward(events)[0, 0].item() == pytest.approx(-REWARD.friendly_fire_penalty)
+    assert env._friendly_kills_by_learners(events).item() == 1
+
+
+def test_teammates_are_marked_and_known_out_of_view():
+    env = team_env()
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 1, (300.0, 0.0), heading=math.pi / 2)  # teammate, in view ahead
+    place_snake(env.arena, 0, 2, (0.0, 300.0), heading=0.0)  # opponent, in view
+    place_snake(env.arena, 0, 3, (0.0, -4000.0), heading=0.0)  # opponent, far out of view
+    encoder = env.encoder
+    grid, scalars = encoder.encode(env.snapshot(), torch.tensor([0, 2]))
+    teammates = grid[0, 0, encoder.teammate_channel].float()
+    assert teammates.sum() > 0  # slot 1 is drawn in slot 0's teammate channel
+    assert grid[0, 1, encoder.teammate_channel].sum() == 0  # slot 2's teammate (slot 3) is out of view
+
+    layout_start = scalars.shape[-1] - 12  # the teammate scalars come last from the encoder
+    first = scalars[0, 1, layout_start:layout_start + 6]
+    assert first[0] == 1.0 and first[1] == 1.0  # slot 2 knows of slot 3, beyond 4 view radii
+    assert first[2].item() == pytest.approx(-1.0, abs=0.05)  # straight to its right (bearing -90 degrees)
+
+
+def test_teammates_walls_are_no_trap_and_a_shared_trap_pays_the_whole_team():
+    heads = [(0.0, 0.0), (300.0, 0.0), (-300.0, 0.0), (0.0, 3000.0)]
+    halves = [None, ring(300.0, 0.0, 179.0), ring(300.0, 180.0, 359.0), None]
+    opponents_trap = snapshot_of(heads, halves)
+    opponents_trap.team = torch.tensor([[0, 1, 1, 2]])  # slots 1 and 2 are a team trapping slot 0
+    measured = enclosure.measure(opponents_trap)
+    assert measured.trap_level[0, 0].item() == pytest.approx(1.0)
+    assert measured.team_shares[0, 0, 1].item() == pytest.approx(1.0, abs=0.01)  # each gets the team's credit
+    assert measured.team_shares[0, 0, 2].item() == pytest.approx(1.0, abs=0.01)
+
+    own_team = snapshot_of(heads, halves)
+    own_team.team = torch.tensor([[0, 0, 0, 1]])  # the same walls, built by slot 0's own team
+    assert enclosure.measure(own_team).blocked[0, 0].item() == 0.0
+
+
+def test_training_runs_in_team_mode(tmp_path):
+    from dataclasses import replace
+
+    from slither_gym.train import PPOTrainer
+    from test_training import tiny_config
+
+    config = replace(tiny_config(), arena=replace(tiny_config().arena, snakes_per_world=5,
+                                                  learner_snakes_per_world=2, team_size=2))
+    trainer = PPOTrainer(config, tmp_path, torch.device("cpu"), compile=False)
+    trainer.train()
+    assert trainer.update == trainer.num_updates
+    assert trainer.env.team_of_slot.tolist() == [0, 0, 1, 2, 3]
