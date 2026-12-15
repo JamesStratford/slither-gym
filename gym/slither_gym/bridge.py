@@ -32,6 +32,7 @@ import asyncio
 import json
 import time
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import torch
@@ -50,6 +51,7 @@ MAX_FOODS = 4096  # visible food is padded or cut to this, nearest first
 TIMING_REPORT_EVERY = 300  # decisions, about 20 s of play
 NEW_LIFE_PAUSE_S = 1.0  # longer than any gap between decisions while alive
 TEAMMATE_STALE_S = 2.0  # a tab that hasn't reported for this long is dead, at the menu or gone
+TEAM_REPORT_EVERY_S = 10.0
 
 # The client only sees a food's radius; its score value is decided by the server. The
 # simulator treats value as proportional to area. NOT YET CALIBRATED against the live game.
@@ -95,12 +97,13 @@ class GameAction:
 
 
 def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConstants,
-                          device: torch.device, teammates: Sequence[dict] = ()) -> Snapshot:
+                          device: torch.device, teammates: Sequence[dict] = (), fixed_shapes: bool = True) -> Snapshot:
     """Build a one-world Snapshot from the userscript payload; slot 0 is the player.
 
     `teammates` are the other tabs' own reports of their snakes. They take the slots after the
-    player, on its team, whether this tab sees them or not. Snakes are padded to MAX_SNAKES
-    and food to MAX_FOODS, so every snapshot has the same shapes.
+    player, on its team, whether this tab sees them or not. With `fixed_shapes` (for compiled
+    code), snakes are padded to MAX_SNAKES and food to MAX_FOODS so every snapshot has the same
+    shapes; without, only what is there is kept, which is far cheaper to encode on a CPU.
     """
     arena = payload["arena"]
     center = torch.tensor([arena["x"], arena["y"]], dtype=torch.float32)
@@ -111,26 +114,28 @@ def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConst
     rivals = [snake for snake in payload["snakes"] if snake.get("id") not in teammate_ids]
     snakes = [me, *team, *_nearest_snakes(me, rivals, MAX_SNAKES - 1 - len(team))]
     count = len(snakes)
+    slots = MAX_SNAKES if fixed_shapes else count
 
-    head_xy = torch.zeros(MAX_SNAKES, 2)
+    head_xy = torch.zeros(slots, 2)
     head_xy[:count] = torch.tensor([[snake["x"], snake["y"]] for snake in snakes], dtype=torch.float32) - center
-    body_xy = torch.zeros(MAX_SNAKES, max_segments, 2)
-    body_valid = torch.zeros(MAX_SNAKES, max_segments, dtype=torch.bool)
+    body_xy = torch.zeros(slots, max_segments, 2)
+    body_valid = torch.zeros(slots, max_segments, dtype=torch.bool)
     for index, snake in enumerate(snakes):
         parts = torch.tensor(snake["parts"], dtype=torch.float32).view(-1, 2)[:max_segments]
         body_xy[index, : len(parts)] = parts - center
         body_valid[index, : len(parts)] = True
 
     def per_snake(values: list[float], dtype=torch.float32) -> torch.Tensor:
-        padded = torch.zeros(MAX_SNAKES, dtype=dtype)
+        padded = torch.zeros(slots, dtype=dtype)
         padded[:count] = torch.tensor(values, dtype=dtype)
         return padded
 
     scale = per_snake([float(snake["sc"]) for snake in snakes])
     scale[count:] = 1.0
     foods = _nearest_foods(payload["me"], torch.tensor(payload["foods"], dtype=torch.float32).view(-1, 3))
-    food_xy, food_radius = torch.zeros(MAX_FOODS, 2), torch.zeros(MAX_FOODS)
-    food_alive = torch.zeros(MAX_FOODS, dtype=torch.bool)
+    food_slots = MAX_FOODS if fixed_shapes else max(1, len(foods))
+    food_xy, food_radius = torch.zeros(food_slots, 2), torch.zeros(food_slots)
+    food_alive = torch.zeros(food_slots, dtype=torch.bool)
     food_xy[: len(foods)] = foods[:, :2] - center
     food_radius[: len(foods)] = foods[:, 2]
     food_alive[: len(foods)] = True
@@ -142,7 +147,7 @@ def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConst
         radius=to_world(mechanics.body_radius(scale)),
         scale=to_world(scale),
         score=to_world(per_snake([float(snake["score"]) for snake in snakes])),
-        alive=to_world(torch.arange(MAX_SNAKES) < count),
+        alive=to_world(torch.arange(slots) < count),
         boosting=to_world(per_snake([is_boosting(float(snake["sp"]), constants) for snake in snakes], torch.bool)),
         body_xy=to_world(body_xy),
         body_valid=to_world(body_valid),
@@ -150,13 +155,13 @@ def snapshot_from_payload(payload: dict, max_segments: int, constants: GameConst
         food_value=to_world(food_value_from_radius(food_radius) * food_alive),
         food_alive=to_world(food_alive),
         arena_radius=torch.tensor([float(arena["radius"])], device=device),
-        team=to_world(_team_ids(len(team))),
+        team=to_world(_team_ids(len(team), slots)),
     )
 
 
-def _team_ids(teammates: int) -> torch.Tensor:
+def _team_ids(teammates: int, slots: int) -> torch.Tensor:
     """Slot 0 and the `teammates` after it share team 0; every other slot is its own team."""
-    team = torch.arange(MAX_SNAKES)
+    team = torch.arange(slots)
     team[: 1 + teammates] = 0
     return team
 
@@ -191,6 +196,7 @@ class PolicyController:
         # Snapshots are padded to fixed sizes, so compiled code is built once and reused.
         self.encoder = ObservationEncoder(self.config.observation, self.config.arena.boost_min_score, compile=compile)
         self._act = torch.compile(self.policy.act) if compile else self.policy.act
+        self.fixed_shapes = compile
         self.player_slot = torch.tensor([0], device=device)
         self.decision_times_ms: list[float] = []
         if compile:
@@ -230,7 +236,8 @@ class PolicyController:
         tab.last_decision_at = now
 
         constants = self.config.game
-        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device, teammates)
+        snapshot = snapshot_from_payload(payload, constants.growth_table_segments, constants, self.device, teammates,
+                                         fixed_shapes=self.fixed_shapes)
         grid, scalars = self.encoder.encode(snapshot, self.player_slot)
         if self.config.observation.previous_action:
             scalars = torch.cat((scalars[:, 0], previous_action_features(tab.previous_action)), dim=-1)
@@ -300,9 +307,26 @@ class TeamRoom:
             return None
         return next((tab.server for tab in self._live_tabs() if tab.server), None)
 
+    def summary(self) -> str:
+        """One line per tab: whether it reports enough to team with, where it plays, its teammates."""
+        lines = [f"team: {len(self.tabs)} tab(s), team server {_server_name(self.team_server())}"]
+        for number, tab in enumerate(list(self.tabs.values()), start=1):
+            if tab.me is None:
+                lines.append(f"  tab {number}: not playing")
+                continue
+            missing = [field for field, value in (("snake id", tab.me.get("id")), ("server", tab.server)) if value is None]
+            if missing:
+                lines.append(f"  tab {number}: can't team: its client sends no {' or '.join(missing)} (update it)")
+                continue
+            teammates = [str(teammate["id"]) for teammate in self.teammates(tab)]
+            lines.append(f"  tab {number}: snake {tab.me['id']} on {_server_name(tab.server)}, "
+                         f"teammates {', '.join(teammates) or 'none'}")
+        return "\n".join(lines)
+
     def _live_tabs(self) -> list[Tab]:
         now = time.monotonic()
-        return [tab for tab in self.tabs.values() if tab.me is not None and now - tab.reported_at < TEAMMATE_STALE_S]
+        return [tab for tab in list(self.tabs.values())
+                if tab.me is not None and now - tab.reported_at < TEAMMATE_STALE_S]
 
 
 async def serve(controller: PolicyController, room: TeamRoom, host: str, port: int) -> None:
@@ -312,7 +336,9 @@ async def serve(controller: PolicyController, room: TeamRoom, host: str, port: i
         print(f"client connected from {websocket.remote_address} ({len(room.tabs)} connected)", flush=True)
         try:
             async for message in websocket:
-                reply = respond(controller, room, tab, json.loads(message))
+                # Decided on one worker thread, in turn, so this loop keeps answering keep-alive
+                # pings while a decision runs: tabs drop otherwise when several share a busy CPU.
+                reply = await loop.run_in_executor(decider, respond, controller, room, tab, json.loads(message))
                 if reply is not None:
                     await websocket.send(json.dumps(reply))
         except websockets.exceptions.ConnectionClosed:
@@ -321,9 +347,21 @@ async def serve(controller: PolicyController, room: TeamRoom, host: str, port: i
             room.leave(websocket)
         print(f"client disconnected ({len(room.tabs)} connected)", flush=True)
 
+    async def report_team() -> None:
+        while True:
+            await asyncio.sleep(TEAM_REPORT_EVERY_S)
+            if room.teams and room.tabs:
+                print(room.summary(), flush=True)
+
+    loop = asyncio.get_running_loop()
+    decider = ThreadPoolExecutor(max_workers=1)
     async with websockets.serve(handle, host, port):
         print(f"bridge listening on ws://{host}:{port}", flush=True)
-        await asyncio.Future()
+        await report_team()
+
+
+def _server_name(server: dict | None) -> str:
+    return f"{server['ip']}:{server['po']}" if server else "unknown"
 
 
 def respond(controller: PolicyController, room: TeamRoom, tab: Tab, message: dict) -> dict | None:

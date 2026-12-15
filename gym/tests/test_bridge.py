@@ -1,6 +1,6 @@
 import torch
 
-from slither_gym.bridge import PolicyController, constant_mismatches, food_radius_from_value, snapshot_from_payload
+from slither_gym.bridge import PolicyController, Tab, constant_mismatches, food_radius_from_value, snapshot_from_payload
 from slither_gym.checkpoint import build_policy, config_to_dict
 from slither_gym.config import GameConstants, ObservationConfig, TrainConfig
 from slither_gym.env import previous_action_features, straight_actions
@@ -177,3 +177,18 @@ def test_team_room_matches_tabs_on_one_server_and_points_strays_at_it(tmp_path):
     assert respond(controller, room, controller.new_tab(), {"type": "hello"}) == {
         "type": "join", "payload": {"ip": "1.2.3.4", "po": 444}}
     assert TeamRoom(teams=False).teammates(first) == []
+
+
+def test_cpu_snapshots_keep_only_whats_there_and_the_summary_explains_teaming():
+    from slither_gym.bridge import TeamRoom
+
+    constants = GameConstants()
+    me, teammate = snake_report(1, 0.0, 0.0), snake_report(2, 300.0, 0.0)
+    snapshot = snapshot_from_payload(team_payload(me, [teammate]), constants.growth_table_segments, constants,
+                                     "cpu", teammates=[teammate], fixed_shapes=False)
+    assert snapshot.alive.shape == (1, 2) and snapshot.team[0].tolist() == [0, 0]
+
+    room = TeamRoom(teams=True)
+    old_client = {"x": 0.0, "y": 0.0}  # no id, no server: a client from before team support
+    room.join("old", Tab(memory=None, previous_action=torch.zeros(1, 2), me=old_client))
+    assert "sends no snake id or server" in room.summary()
