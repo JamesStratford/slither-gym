@@ -20,6 +20,9 @@ from slither_gym import mechanics
 from slither_gym.config import ArenaConfig, GameConstants
 
 BORDER = -1
+SPAWN_CANDIDATES = 8
+SPREAD_SPAWN_CANDIDATES = 16  # more tries when spawning apart from a pack
+SPAWN_CLEARANCE = 400.0  # a spread spawn keeps at least this far from every body
 NOT_KILLED = -2
 
 
@@ -149,15 +152,19 @@ class Arena:
         self._place_natural_food(natural_slots)
         self.respawn(torch.ones_like(self.alive))
 
-    def respawn(self, mask: torch.Tensor) -> None:
-        """Respawn snakes selected by `mask` (B, S) at clear spots, coiled up."""
+    def respawn(self, mask: torch.Tensor, apart_from: torch.Tensor | None = None) -> None:
+        """Respawn snakes selected by `mask` (B, S) at clear spots, coiled up.
+
+        `apart_from` (B, S, S) marks, for each slot, living snakes to spawn as far as possible
+        from (its teammates, so a pack has to find each other), still clear of every body.
+        """
         score = torch.where(mask, self._sample_spawn_score(), self.score)
         segments = self.mechanics.segment_count(score)
         radius = mechanics.body_radius(mechanics.body_scale(segments))
 
         coil = self._coil_offsets(segments, radius)  # (B, S, L, 2) newest-first
         coil = _rotate(coil, 2 * math.pi * self._uniform(self.num_worlds, self.num_snakes, 1))
-        points = self._choose_spawn_points()[:, :, None, :] + coil - coil[:, :, :1, :]
+        points = self._choose_spawn_points(apart_from)[:, :, None, :] + coil - coil[:, :, :1, :]
 
         ring_index = torch.remainder(-self._segment_ids, self.num_segments)
         trail = torch.empty_like(self.trail)
@@ -196,10 +203,13 @@ class Arena:
         spiral_radius = inner_radius + pitch * theta
         return torch.stack((spiral_radius * torch.cos(theta), spiral_radius * torch.sin(theta)), dim=-1)
 
-    def _choose_spawn_points(self, candidates: int = 8) -> torch.Tensor:
-        """Per snake slot, the candidate point farthest from existing snakes: (B, S, 2)."""
+    def _choose_spawn_points(self, apart_from: torch.Tensor | None = None) -> torch.Tensor:
+        """Per snake slot, the candidate point farthest from existing snakes: (B, S, 2). Slots with
+        `apart_from` snakes take, among candidates clear of every body, the one farthest from them."""
         worlds, snakes = self.num_worlds, self.num_snakes
-        spawn_radius = 0.65 * self.arena_radius[:, None, None, None]
+        candidates = SPREAD_SPAWN_CANDIDATES if apart_from is not None else SPAWN_CANDIDATES
+        spread = 0.9 if apart_from is not None else 0.65
+        spawn_radius = spread * self.arena_radius[:, None, None, None]
         candidate_xy = _uniform_disk(worlds, snakes, candidates, device=self.device) * spawn_radius
 
         body_xy, body_valid = self.body_points()
@@ -208,8 +218,22 @@ class Arena:
         obstacle_valid = body_valid[:, :, ::stride].reshape(worlds, 1, 1, -1)
         distance_sq = _pairwise_distance_sq(candidate_xy.reshape(worlds, -1, 2), obstacles[:, 0])
         distance_sq = distance_sq.view(worlds, snakes, candidates, -1).masked_fill(~obstacle_valid, float("inf"))
-        best = distance_sq.amin(dim=-1).argmax(dim=-1)  # (B, S)
+        clearance = distance_sq.amin(dim=-1)  # (B, S, C)
+        score = clearance
+        if apart_from is not None:
+            score = torch.where(apart_from.any(-1, keepdim=True) & self.alive.any(-1)[:, None, None],
+                                self._spread_score(candidate_xy, clearance, apart_from), clearance)
+        best = score.argmax(dim=-1)  # (B, S)
         return torch.gather(candidate_xy, 2, best[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
+
+    def _spread_score(self, candidate_xy: torch.Tensor, clearance: torch.Tensor, apart_from: torch.Tensor) -> torch.Tensor:
+        """(B, S, C) distance from each candidate to the nearest living snake to keep apart from,
+        for candidates clear of bodies; below zero for the rest, ranked by their clearance."""
+        to_heads = ((candidate_xy[:, :, :, None] - self.head_xy[:, None, None]) ** 2).sum(-1)  # (B, S, C, J)
+        keep_apart = (apart_from & self.alive[:, None, :])[:, :, None, :]
+        nearest = to_heads.masked_fill(~keep_apart, float("inf")).amin(-1)
+        clear = clearance >= SPAWN_CLEARANCE**2
+        return torch.where(clear, nearest.clamp(max=1e12), clearance - 1e13)
 
     # ------------------------------------------------------------------ stepping
 
