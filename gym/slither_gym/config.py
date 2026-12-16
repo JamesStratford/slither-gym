@@ -59,6 +59,9 @@ class ArenaConfig:
     # snakes. They keep the body length cap (max_segments), so they cost no extra compute.
     behemoths_per_world: int = 1
     behemoth_score_range: tuple[float, float] = (5000.0, 25000.0)
+    # When there are pack worlds, put behemoths only there: the biggest prize in training then
+    # sits where a spread-out team has to regroup to take it, rather than rewarding lone hunts.
+    behemoths_only_in_pack_worlds: bool = True
 
     boost_min_score: float = 20.0
     boost_cost_per_second: float = 4.0
