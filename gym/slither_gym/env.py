@@ -17,7 +17,9 @@ import torch
 
 from slither_gym import bots, enclosure
 from slither_gym.config import ArenaConfig, ObservationConfig, TrainConfig
-from slither_gym.observation import ENCLOSURE_SCALARS, NUM_SCALARS, TEAMMATE_SCALARS, ObservationEncoder
+from slither_gym.observation import (
+    ENCLOSURE_SCALARS, NUM_SCALARS, TEAMMATE_BODY_SCALARS, TEAMMATE_SCALARS, ObservationEncoder,
+)
 from slither_gym.sim import BORDER, Arena, DecisionEvents
 
 TURN_OFFSETS = (-math.pi / 2, -math.pi / 4, -math.pi / 8, -math.pi / 16, 0.0,
@@ -35,6 +37,7 @@ def scalar_layout(config: ObservationConfig) -> list[tuple[str, int]]:
     """(group, index) for each scalar input, in order: base, enclosure, teammates, previous action."""
     groups = [("base", NUM_SCALARS), ("enclosure", ENCLOSURE_SCALARS if config.enclosure else 0),
               ("teammates", TEAMMATE_SCALARS if config.teammates else 0),
+              ("teammate bodies", TEAMMATE_BODY_SCALARS if config.teammate_bodies else 0),
               ("previous action", PREVIOUS_ACTION_SIZE if config.previous_action else 0)]
     return [(group, index) for group, size in groups for index in range(size)]
 

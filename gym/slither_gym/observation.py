@@ -33,6 +33,8 @@ ENCLOSURE_SCALARS = 6
 SHOWN_TEAMMATES = 2
 TEAMMATE_FAR_VIEWS = 40.0  # about the width of the live arena, at the starting zoom
 TEAMMATE_SCALARS = 6 * SHOWN_TEAMMATES
+TEAMMATE_BODY_SCALARS = 3
+TEAMMATE_BODY_FALLOFF = 200.0  # units of gap over which closeness falls by a factor of e
 
 _FOOD_SATURATION = math.log1p(10.0)
 _SCORE_NORMALIZER = math.log(10_000.0)
@@ -97,6 +99,8 @@ class ObservationEncoder:
             scalars = torch.cat((scalars, enclosure_features(snapshot, observers)), dim=-1)
         if self.config.teammates:
             scalars = torch.cat((scalars, teammate_features(snapshot, observers, poses[0])), dim=-1)
+        if self.config.teammate_bodies:
+            scalars = torch.cat((scalars, teammate_body_features(snapshot, observers, poses[0])), dim=-1)
         return grid_uint8, scalars
 
     def _empty_canvas(self, pose: "_ObserverPose") -> torch.Tensor:
@@ -268,6 +272,30 @@ def teammate_features(snapshot: Snapshot, observers: torch.Tensor, pose: "_Obser
     features = features.flatten(2)
     missing = TEAMMATE_SCALARS - features.shape[-1]
     return torch.nn.functional.pad(features, (0, missing)) if missing else features
+
+
+def teammate_body_features(snapshot: Snapshot, observers: torch.Tensor, pose: "_ObserverPose") -> torch.Tensor:
+    """(B, So, TEAMMATE_BODY_SCALARS): closeness of the nearest point of any living teammate (head
+    or body), exp(-gap / TEAMMATE_BODY_FALLOFF) where gap is the space between the two bodies' edges
+    (1 when touching), then the sine and cosine of its bearing from our heading. Zeros without one."""
+    worlds, observer_count = pose.heading.shape
+    if snapshot.team is None:
+        return torch.zeros(worlds, observer_count, TEAMMATE_BODY_SCALARS, device=pose.heading.device)
+    snakes = snapshot.alive.shape[1]
+    slot = torch.arange(snakes, device=observers.device)
+    teammate = ((snapshot.team[:, None, :] == snapshot.team[:, observers][:, :, None])
+                & (slot[None, None, :] != observers[None, :, None]) & snapshot.alive[:, None, :])  # (B, So, S)
+    points = torch.cat((snapshot.head_xy[:, :, None], snapshot.body_xy), dim=2)  # (B, S, P, 2)
+    valid = torch.cat((snapshot.alive[:, :, None], snapshot.body_valid), dim=2)
+    relative = points[:, None] - pose.head_xy[:, :, None, None]  # (B, So, S, P, 2)
+    distance = relative.norm(dim=-1).masked_fill(~(valid[:, None] & teammate[..., None]), float("inf"))
+    nearest, flat_index = distance.flatten(2).min(dim=-1)  # (B, So)
+    gap = nearest - snapshot.radius[:, observers] - snapshot.radius.gather(1, (flat_index // points.shape[2]))
+    closeness = torch.exp(-gap.clamp_min(0.0) / TEAMMATE_BODY_FALLOFF).nan_to_num(0.0)
+    offset = relative.flatten(2, 3).gather(2, flat_index[..., None, None].expand(-1, -1, 1, 2)).squeeze(2)
+    bearing = torch.atan2(offset[..., 1], offset[..., 0]) - pose.heading
+    found = nearest.isfinite().float()
+    return torch.stack((closeness * found, torch.sin(bearing) * found, torch.cos(bearing) * found), dim=-1)
 
 
 def enclosure_features(snapshot: Snapshot, observers: torch.Tensor) -> torch.Tensor:

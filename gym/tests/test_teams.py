@@ -92,7 +92,7 @@ def test_teammates_are_marked_and_known_out_of_view():
     assert teammates.sum() > 0  # slot 1 is drawn in slot 0's teammate channel
     assert grid[0, 1, encoder.teammate_channel].sum() == 0  # slot 2's teammate (slot 3) is out of view
 
-    layout_start = scalars.shape[-1] - 12  # the teammate scalars come last from the encoder
+    layout_start = scalars.shape[-1] - 12 - 3  # the teammate scalars, then the teammate-body ones
     first = scalars[0, 1, layout_start:layout_start + 6]
     assert first[0] == 1.0  # slot 2 knows of slot 3, far out of view
     views_away = 4000.0 / env.encoder.config.view_radius
@@ -286,3 +286,25 @@ def test_corpse_food_remembers_whose_it_was():
     arena._eat_food()
     assert arena.corpse_eaten_from[0, 0, 1].item() == pytest.approx(arena.corpse_eaten[0, 0].item())
     assert arena.corpse_eaten_from[0, 0, 1].item() > 0
+
+
+
+def test_the_nearest_teammate_body_is_sensed_precisely():
+    from slither_gym.observation import TEAMMATE_BODY_FALLOFF, teammate_body_features, _ObserverPose
+
+    env = team_env()
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 1, (0.0, 3000.0), heading=0.0)  # teammate, far
+    place_snake(env.arena, 0, 2, (0.0, 200.0), heading=0.0)  # opponent, close: not a teammate
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)
+    snapshot = env.snapshot()
+    observers = torch.tensor([0])
+    pose = _ObserverPose.views_from_snapshot(snapshot, observers, env.encoder.config)[0]
+    far = teammate_body_features(snapshot, observers, pose)[0, 0]
+    assert 0.0 < far[0].item() < 0.01  # thousands of units away
+    assert far[1].item() > 0.9  # to the left (positive bearing), where slot 1 lies
+
+    place_snake(env.arena, 0, 1, (100.0, 0.0), heading=0.0)  # teammate right ahead, nearly touching
+    near = teammate_body_features(env.snapshot(), observers, pose)[0, 0]
+    assert near[0].item() > math.exp(-100.0 / TEAMMATE_BODY_FALLOFF)
+    assert near[2].item() > 0.9  # straight ahead

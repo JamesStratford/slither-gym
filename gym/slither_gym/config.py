@@ -116,6 +116,9 @@ class ObservationConfig:
     # Mark teammates' bodies in their own channel, and append where up to two teammates are
     # (distance, bearing and heading), even out of view: the shared awareness a team plays with.
     teammates: bool = True
+    # Append how close the nearest teammate's body is (1 when touching, fading by ~600 units)
+    # and its direction: teammates are lethal too, and packing close needs a precise sense of them.
+    teammate_bodies: bool = True
 
 
 @dataclass

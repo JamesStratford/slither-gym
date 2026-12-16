@@ -32,7 +32,8 @@ SCALAR_WEIGHT = "scalar_encoder.0.weight"
 # checkpoints were trained with (new runs get the dataclass default instead).
 _LEGACY_DEFAULTS = {
     "observation": {"fine_view_radius": 0.0, "motion_channels": False, "previous_action": False,
-                    "enclosure": False, "teammates": False},
+                    "enclosure": False, "teammates": False,
+                    "teammate_bodies": False},
     "arena": {"action_delay_max": 0},
     "network": {"memory_size": 0, "blocks_per_stage": 2, "opponent_prediction": False},
     "exploiter": {"worlds": 0},
@@ -75,7 +76,7 @@ def input_widenings(saved: ObservationConfig, wanted: ObservationConfig) -> dict
     observation change alters what the existing inputs mean, and the trained weights would no
     longer fit.
     """
-    added = ("motion_channels", "previous_action", "enclosure", "teammates")
+    added = ("motion_channels", "previous_action", "enclosure", "teammates", "teammate_bodies")
     if replace(saved, **{name: getattr(wanted, name) for name in added}) != wanted:
         raise ValueError("a resumed checkpoint can gain inputs, but its other observation settings must stay as trained")
     if any(getattr(saved, name) and not getattr(wanted, name) for name in added):
