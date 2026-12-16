@@ -49,14 +49,14 @@ def test_nearby_teammates_share_a_kill_and_friendly_fire_costs_more_than_dying()
     place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)
     env.arena.score[0, 0] = 1000.0  # as big as its victims: no giant-kill bonus here
 
-    for teammate_at, share in (((500.0, 0.0), REWARD.team_kill_share),  # an assist
-                               ((0.0, 3000.0), REWARD.distant_team_kill_share)):  # elsewhere in the arena
+    for teammate_at, share, pack in (((500.0, 0.0), REWARD.team_kill_share, REWARD.pack_kill_multiplier),
+                                     ((0.0, 3000.0), REWARD.distant_team_kill_share, REWARD.lone_kill_multiplier)):
         place_snake(env.arena, 0, 1, teammate_at, heading=0.0)
         events = quiet_events(env)
         kill(events, killer=0, victim=2)
         kills = env._kill_reward(events)[0]
-        assert kills[0].item() == pytest.approx(worth)
-        assert kills[1].item() == pytest.approx(share * worth)
+        assert kills[0].item() == pytest.approx(worth * pack)  # a pack kill pays more, a lone one less
+        assert kills[1].item() == pytest.approx(share * worth * pack)
         assert kills[3].item() == 0.0  # the victim's teammate gets nothing
 
     events = quiet_events(env)
@@ -192,3 +192,26 @@ def test_pack_worlds_spawn_teammates_far_apart():
     env._start_new_lives(died)
     respawned = (env.arena.head_xy[:4, 0] - env.arena.head_xy[:4, 1]).norm(dim=-1)
     assert respawned.mean().item() > 3000.0
+
+
+
+def test_straying_from_the_pack_costs_every_decision():
+    env = team_env()
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 1, (2000.0, 0.0), heading=0.0)  # within isolation range of slot 0
+    place_snake(env.arena, 0, 2, (0.0, 3000.0), heading=0.0)
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)  # slots 2 and 3 are 6000 apart
+    assert env._isolated()[0, :4].tolist() == [0.0, 0.0, 1.0, 1.0]
+    env.arena.alive[0, 3] = False
+    assert env._isolated()[0, 2].item() == 0.0  # the last of a team isn't charged for being alone
+
+
+def test_team_spirit_shares_each_teams_fortunes():
+    env = team_env()  # teams: slots 0+1, slots 2+3, bot 4 alone
+    reward = torch.tensor([[1.0, 0.0, 0.0, -1.0, 5.0]])
+    blended = env._with_team_spirit(reward)[0]
+    spirit = REWARD.team_spirit
+    assert blended[0].item() == pytest.approx((1 - spirit) * 1.0 + spirit * 0.5)
+    assert blended[1].item() == pytest.approx(spirit * 0.5)  # its teammate did well
+    assert blended[3].item() == pytest.approx((1 - spirit) * -1.0 + spirit * -0.5)
+    assert blended[4].item() == pytest.approx(5.0)  # alone: unchanged

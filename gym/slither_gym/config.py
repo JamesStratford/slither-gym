@@ -180,6 +180,19 @@ class RewardConfig:
     regroup_range: float = 20000.0
     regroup_scale: float = 500.0
     friendly_fire_penalty: float = 2.0  # for killing a teammate: more than dying costs
+    # What makes a pack worth being, rather than shaping that only guides towards it. A kill
+    # by a snake with a living teammate pays `pack_kill_multiplier` times as much with one
+    # within `pack_radius`, and `lone_kill_multiplier` times without; solo worlds are unchanged.
+    pack_kill_multiplier: float = 2.0
+    lone_kill_multiplier: float = 0.75
+    pack_radius: float = 1500.0
+    # Charged every decision a snake with a living teammate has none within `isolation_radius`.
+    # Not refunded, so straying from the pack costs for as long as it lasts.
+    isolation_cost: float = 0.01
+    isolation_radius: float = 2500.0
+    # Each snake's reward becomes (1 - team_spirit) of its own plus team_spirit of its team's
+    # mean, so it cares whether its teammates survive and score (OpenAI Five's team spirit).
+    team_spirit: float = 0.2
     alive_bonus: float = 0.0
 
 

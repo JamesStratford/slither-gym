@@ -94,7 +94,10 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   play solo, so the policy stays as strong alone as with teammates. In half of the team
   worlds (`--arena.pack_world_share`) teammates spawn and respawn as far from each other as
   the arena allows, as on a live server, so the team has to find each other before hunting
-  as a pack. The gauntlet plays teams
+  as a pack. Being a pack pays for itself: a kill with a teammate within 1,500 units pays
+  double and one without three-quarters; every decision with no teammate within 2,500 costs
+  0.01; and each snake's reward blends in a fifth of its team's mean (team spirit). Snakes
+  without a living teammate, and solo worlds, are unaffected. The gauntlet plays teams
   with `--team-size N` and the bridge with `--team` (see below).
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from the league) and scripted bots. The league keeps recent snapshots (one per

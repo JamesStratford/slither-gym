@@ -241,7 +241,7 @@ class SelfPlayArena:
             self._record_team_spacing()
         if self.shapes_enclosure:
             reward = reward + self._enclosure_shaping(events.died)
-        return StepOutcome(reward, events, stats)
+        return StepOutcome(self._with_team_spirit(reward), events, stats)
 
     def _enclosure_shaping(self, died: torch.Tensor) -> torch.Tensor:
         """Potential-based reward for encirclement: gamma * potential(now) - potential(before).
@@ -342,8 +342,38 @@ class SelfPlayArena:
         reward += self._kill_reward(events)
         reward += config.corpse_food_per_score * events.corpse_eaten
         reward += config.alive_bonus * ~events.died
+        reward -= config.isolation_cost * self._isolated()
         death_penalty = config.death_base + config.death_per_log_score * self._log_size(events.score_at_death)
         return reward - death_penalty * events.died
+
+    def _pack_kill_factor(self) -> torch.Tensor:
+        """(B, S) how much a kill by each snake is worth: more with a teammate close, less alone,
+        unchanged for snakes with no living teammate (solo worlds, or the last of a team)."""
+        config = self.reward_config
+        has_teammate = self._living_teammates().any(-1)
+        packed = self._teammates_within(config.pack_radius).any(-1)
+        factor = torch.where(packed, config.pack_kill_multiplier, config.lone_kill_multiplier)
+        return torch.where(has_teammate, factor, torch.ones_like(factor))
+
+    def _isolated(self) -> torch.Tensor:
+        """(B, S) living snakes with a living teammate but none within `isolation_radius`."""
+        near = self._teammates_within(self.reward_config.isolation_radius).any(-1)
+        return (self.arena.alive & self._living_teammates().any(-1) & ~near).float()
+
+    def _living_teammates(self) -> torch.Tensor:
+        """(B, S, S) each slot's living teammates."""
+        return self._teammates() & self.arena.alive[:, None, :]
+
+    def _with_team_spirit(self, reward: torch.Tensor) -> torch.Tensor:
+        """Blend each snake's reward with its team's mean: (1 - spirit) own + spirit team mean."""
+        spirit = self.reward_config.team_spirit
+        if not spirit:
+            return reward
+        teams = self.team_of_slot.shape[1]
+        total = torch.zeros(self.num_worlds, teams, device=self.device).scatter_add_(1, self.team_of_slot, reward)
+        members = torch.zeros_like(total).scatter_add_(1, self.team_of_slot, torch.ones_like(reward))
+        team_mean = (total / members.clamp_min(1.0)).gather(1, self.team_of_slot)
+        return (1.0 - spirit) * reward + spirit * team_mean
 
     def _size_upset(self, events: DecisionEvents) -> torch.Tensor:
         """(B, S) for each killed snake, ln(its score / its killer's score) when it was the bigger."""
@@ -371,7 +401,7 @@ class SelfPlayArena:
         friendly = self._friendly(events)
         worth = config.kill_bonus + config.kill_bonus_per_log_victim_score * self._log_size(events.score_at_death)
         worth = worth + config.giant_kill_bonus * self._size_upset(events)
-        earned = self._credit_to_killers(events, worth * ~friendly)  # (B, S) by killer
+        earned = self._credit_to_killers(events, worth * ~friendly) * self._pack_kill_factor()  # by killer
         near = self._teammates_within(config.assist_radius).float()  # (B, M, K): M near teammate K
         teammates = self._teammates().float()
         assisted = torch.einsum("bmk,bk->bm", near, earned)  # kills by teammates this snake was near
