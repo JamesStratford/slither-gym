@@ -135,6 +135,8 @@ class SelfPlayArena:
         self.discount = config.ppo.gamma
         self.device = torch.device(device)
         self.arena = Arena(arena_config, config.game, self.device, compile=compile)
+        if arena_config.behemoths_only_in_pack_worlds and pack_worlds(arena_config).any():
+            self.arena.behemoth_worlds = pack_worlds(arena_config).to(self.device)
         self.encoder = ObservationEncoder(config.observation, arena_config.boost_min_score, compile=compile)
 
         learners, opponents = arena_config.learner_snakes_per_world, arena_config.opponent_snakes_per_world
@@ -340,15 +342,15 @@ class SelfPlayArena:
             torch.log(final_score.clamp_min(1.0)) - torch.log((final_score - events.score_gain).clamp_min(1.0))
         )
         reward += self._kill_reward(events)
-        reward += config.corpse_food_per_score * events.corpse_eaten
+        reward += config.corpse_food_per_score * events.corpse_eaten * self._pack_factor()
         reward += config.alive_bonus * ~events.died
         reward -= config.isolation_cost * self._isolated()
         death_penalty = config.death_base + config.death_per_log_score * self._log_size(events.score_at_death)
         return reward - death_penalty * events.died
 
-    def _pack_kill_factor(self) -> torch.Tensor:
-        """(B, S) how much a kill by each snake is worth: more with a teammate close, less alone,
-        unchanged for snakes with no living teammate (solo worlds, or the last of a team)."""
+    def _pack_factor(self) -> torch.Tensor:
+        """(B, S) how much each snake's kills and corpse food are worth: more with a teammate close,
+        less alone, unchanged for snakes with no living teammate (solo worlds, or the last of a team)."""
         config = self.reward_config
         has_teammate = self._living_teammates().any(-1)
         packed = self._teammates_within(config.pack_radius).any(-1)
@@ -401,7 +403,7 @@ class SelfPlayArena:
         friendly = self._friendly(events)
         worth = config.kill_bonus + config.kill_bonus_per_log_victim_score * self._log_size(events.score_at_death)
         worth = worth + config.giant_kill_bonus * self._size_upset(events)
-        earned = self._credit_to_killers(events, worth * ~friendly) * self._pack_kill_factor()  # by killer
+        earned = self._credit_to_killers(events, worth * ~friendly) * self._pack_factor()  # by killer
         near = self._teammates_within(config.assist_radius).float()  # (B, M, K): M near teammate K
         teammates = self._teammates().float()
         assisted = torch.einsum("bmk,bk->bm", near, earned)  # kills by teammates this snake was near

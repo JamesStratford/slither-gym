@@ -94,7 +94,8 @@ class Arena:
 
         self.arena_radius = zeros(worlds)
         self._snake_ids = torch.arange(snakes, device=self.device)
-        self._is_behemoth = self._snake_ids >= snakes - config.behemoths_per_world
+        self._is_behemoth_slot = self._snake_ids >= snakes - config.behemoths_per_world
+        self.behemoth_worlds = torch.ones(worlds, dtype=torch.bool, device=self.device)  # (B,) set by the env
         self._segment_ids = torch.arange(segments, device=self.device)
         self._obstacle_owner = torch.cat((self._snake_ids.repeat_interleave(segments), self._snake_ids))
         self._tightening_ramp = _tightening_ramp(segments, self.device)
@@ -191,7 +192,8 @@ class Arena:
         score = torch.where(is_big, big_score, self.config.start_score)
         low, high = self.config.behemoth_score_range
         behemoth_score = torch.exp(math.log(low) + (math.log(high) - math.log(low)) * self._uniform(*shape))
-        return torch.where(self._is_behemoth[None, :], behemoth_score, score)
+        is_behemoth = self._is_behemoth_slot[None, :] & self.behemoth_worlds[:, None]
+        return torch.where(is_behemoth, behemoth_score, score)
 
     def _coil_offsets(self, segments: torch.Tensor, radius: torch.Tensor) -> torch.Tensor:
         """Archimedean spiral so long spawned snakes don't become arena-spanning walls."""

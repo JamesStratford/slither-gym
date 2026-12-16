@@ -215,3 +215,33 @@ def test_team_spirit_shares_each_teams_fortunes():
     assert blended[1].item() == pytest.approx(spirit * 0.5)  # its teammate did well
     assert blended[3].item() == pytest.approx((1 - spirit) * -1.0 + spirit * -0.5)
     assert blended[4].item() == pytest.approx(5.0)  # alone: unchanged
+
+
+def test_behemoths_spawn_only_in_pack_worlds_when_there_are_packs():
+    arena = small_arena_config(num_worlds=8, snakes_per_world=5, learner_snakes_per_world=4, team_size=2,
+                               team_world_share=1.0, pack_world_share=0.5, behemoths_per_world=1)
+    env = SelfPlayArena(TrainConfig(arena=arena, observation=ObservationConfig(grid_size=16)))
+    env.reset()
+    low, _ = arena.behemoth_score_range
+    assert (env.arena.score[:4, 4] >= low).all()  # pack worlds: the last bot is a behemoth
+    assert (env.arena.score[4:, 4] < low).all()  # elsewhere, an ordinary bot
+
+    solo = small_arena_config(num_worlds=4, behemoths_per_world=1)  # no pack worlds: behemoths everywhere
+    solo_env = SelfPlayArena(TrainConfig(arena=solo, observation=ObservationConfig(grid_size=16)))
+    solo_env.reset()
+    assert (solo_env.arena.score[:, -1] >= low).all()
+
+
+def test_corpse_food_pays_more_with_the_pack_close():
+    env = team_env()
+    place_snake(env.arena, 0, 0, (0.0, 0.0), heading=0.0)
+    place_snake(env.arena, 0, 1, (500.0, 0.0), heading=0.0)  # slot 0's teammate, close
+    place_snake(env.arena, 0, 2, (0.0, 3000.0), heading=0.0)
+    place_snake(env.arena, 0, 3, (0.0, -3000.0), heading=0.0)  # slot 2's teammate, far
+    events = quiet_events(env)
+    events.corpse_eaten[0, 0] = events.corpse_eaten[0, 2] = 1000.0
+    without = quiet_events(env)
+    gained = env._reward(events)[0] - env._reward(without)[0]
+    base = REWARD.corpse_food_per_score * 1000.0
+    assert gained[0].item() == pytest.approx(base * REWARD.pack_kill_multiplier)
+    assert gained[2].item() == pytest.approx(base * REWARD.lone_kill_multiplier)
