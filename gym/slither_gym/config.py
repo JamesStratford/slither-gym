@@ -81,6 +81,9 @@ class ArenaConfig:
     # With teams, the share of worlds that play in them; the rest play solo, so the policy
     # stays as strong alone as with teammates.
     team_world_share: float = 0.5
+    # Of the team worlds, the share where teammates spawn, and respawn, far apart, as on a
+    # live server: the team has to find each other before it can hunt as a pack.
+    pack_world_share: float = 0.5
 
     @property
     def bot_snakes_per_world(self) -> int:
@@ -149,9 +152,9 @@ class RewardConfig:
 
     growth_per_score: float = 0.0
     growth_per_log_score: float = 1.0
-    death_base: float = 1.0
+    death_base: float = 0.5
     death_per_log_score: float = 0.25
-    kill_bonus: float = 1.0
+    kill_bonus: float = 2.5
     kill_bonus_per_log_victim_score: float = 0.5
     corpse_food_per_score: float = 0.002
     # On top of the kill reward: `giant_kill_bonus` times ln(victim's score / killer's score)
@@ -195,7 +198,7 @@ class PPOConfig:
     gae_lambda: float = 0.975
     clip_coef: float = 0.2
     value_clip_coef: float = 0.2
-    entropy_coef: float = 0.01
+    entropy_coef: float = 0.0075
     value_coef: float = 0.5
     max_grad_norm: float = 0.5
     normalize_rewards: bool = True

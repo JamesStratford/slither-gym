@@ -72,8 +72,18 @@ def world_teams(arena: ArenaConfig) -> torch.Tensor:
                                  arena.bot_snakes_per_world)
     solo = team_ids(learners, opponents, bots, team_size=1)
     teamed = team_ids(learners, opponents, bots, arena.team_size)
-    team_worlds = round(arena.team_world_share * arena.num_worlds) if arena.team_size > 1 else 0
+    team_worlds = _team_world_count(arena)
     return torch.tensor([teamed] * team_worlds + [solo] * (arena.num_worlds - team_worlds))
+
+
+def pack_worlds(arena: ArenaConfig) -> torch.Tensor:
+    """(B,) the first `pack_world_share` of the team worlds: there teammates spawn far apart."""
+    packs = round(arena.pack_world_share * _team_world_count(arena))
+    return torch.arange(arena.num_worlds) < packs
+
+
+def _team_world_count(arena: ArenaConfig) -> int:
+    return round(arena.team_world_share * arena.num_worlds) if arena.team_size > 1 else 0
 
 
 @dataclass
@@ -135,6 +145,7 @@ class SelfPlayArena:
             [0] * learners + [1] * opponents + [2] * arena_config.bot_snakes_per_world, device=self.device
         )
         self.team_of_slot = world_teams(arena_config).to(self.device)  # (B, S)
+        self.is_pack_world = pack_worlds(arena_config).to(self.device)  # (B,)
         self.turn_offsets = torch.tensor(TURN_OFFSETS, device=self.device)
         self._bot_actions = torch.compile(bots.heuristic_actions) if compile else bots.heuristic_actions
         self._strategy_weights = torch.tensor(arena_config.bot_strategy_weights, device=self.device)
@@ -174,6 +185,7 @@ class SelfPlayArena:
 
     def reset(self) -> Observation:
         self.arena.reset()
+        self._spread_packs()
         self.life_steps.zero_()
         self.life_kills.zero_()
         self.life_prey_score.zero_()
@@ -296,6 +308,24 @@ class SelfPlayArena:
         self.pending_boost = torch.cat((boost[..., None], self.pending_boost[..., :-1]), dim=-1)
         delay = self.action_delay[..., None]
         return self.pending_target.gather(-1, delay).squeeze(-1), self.pending_boost.gather(-1, delay).squeeze(-1)
+
+    def _keep_apart(self) -> torch.Tensor | None:
+        """(B, S, S) in pack worlds, each slot's teammates, whom it spawns far from."""
+        if not self.is_pack_world.any():
+            return None
+        return self._teammates() & self.is_pack_world[:, None, None]
+
+    def _spread_packs(self) -> None:
+        """Re-place pack worlds' snakes one slot at a time, each as far from the teammates already
+        placed as it can get: spawning all at once, none would see the others to keep away from."""
+        keep_apart = self._keep_apart()
+        if keep_apart is None:
+            return
+        for slot in range(self.config.snakes_per_world):
+            mask = torch.zeros_like(self.arena.alive)
+            mask[:, slot] = self.is_pack_world
+            self.arena.alive &= ~mask
+            self.arena.respawn(mask, keep_apart)
 
     def snapshot(self):
         """The arena's snapshot, with each slot's team."""
@@ -442,7 +472,7 @@ class SelfPlayArena:
         self.action_delay = torch.where(starting, new_delay, self.action_delay)
 
     def _start_new_lives(self, died: torch.Tensor) -> None:
-        self.arena.respawn(died)
+        self.arena.respawn(died, self._keep_apart())
         self.life += died.long()
         self.life_steps.masked_fill_(died, 0)
         self.life_kills.masked_fill_(died, 0)

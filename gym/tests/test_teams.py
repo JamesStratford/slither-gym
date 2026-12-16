@@ -171,3 +171,24 @@ def test_team_spacing_is_tallied_for_learners_with_teammates():
     env._record_team_spacing()
     teamed, distance, within = env.team_tally.tolist()
     assert teamed == 4 and distance == pytest.approx(800.0 * 2 + 6000.0 * 2) and within == 2
+
+
+def test_pack_worlds_spawn_teammates_far_apart():
+    from slither_gym.env import pack_worlds
+
+    arena = small_arena_config(num_worlds=8, snakes_per_world=5, learner_snakes_per_world=4, team_size=2,
+                               team_world_share=1.0, pack_world_share=0.5, arena_radius_range=(4000.0, 4000.0))
+    assert pack_worlds(arena).tolist() == [True] * 4 + [False] * 4
+    torch.manual_seed(0)
+    env = SelfPlayArena(TrainConfig(arena=arena, observation=ObservationConfig(grid_size=16)))
+    env.reset()
+    apart = env._nearest_teammate_distance()[:, :4]
+    pack, together = apart[:4].mean().item(), apart[4:].mean().item()
+    assert pack > 1.4 * together  # packs start spread across the arena
+
+    died = torch.zeros_like(env.arena.alive)
+    died[:4, 0] = True  # slot 0 of every pack world dies and respawns away from its teammate
+    env.arena.alive &= ~died
+    env._start_new_lives(died)
+    respawned = (env.arena.head_xy[:4, 0] - env.arena.head_xy[:4, 1]).norm(dim=-1)
+    assert respawned.mean().item() > 3000.0

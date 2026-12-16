@@ -91,7 +91,10 @@ from the checkpoint's, the bridge prints the `--game.*` flags to retrain with.
   log scale out to 40 view radii); killing a teammate costs 2.0, more than dying. Teammates' bodies don't count as a trap,
   and a trap closed by several teammates credits each of them with the whole team's share.
   Only `--arena.team_world_share` of the worlds (half by default) play in teams; the rest
-  play solo, so the policy stays as strong alone as with teammates. The gauntlet plays teams
+  play solo, so the policy stays as strong alone as with teammates. In half of the team
+  worlds (`--arena.pack_world_share`) teammates spawn and respawn as far from each other as
+  the arena allows, as on a live server, so the team has to find each other before hunting
+  as a pack. The gauntlet plays teams
   with `--team-size N` and the bridge with `--team` (see below).
 - **Opponents**: each arena mixes learners (current policy), opponents (frozen past
   policies from the league) and scripted bots. The league keeps recent snapshots (one per
