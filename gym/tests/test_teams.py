@@ -61,7 +61,10 @@ def test_nearby_teammates_share_a_kill_and_friendly_fire_costs_more_than_dying()
 
     events = quiet_events(env)
     kill(events, killer=0, victim=1)
-    assert env._kill_reward(events)[0, 0].item() == pytest.approx(-REWARD.friendly_fire_penalty)
+    friendly_cost = REWARD.friendly_fire_penalty + REWARD.friendly_fire_per_score * 1000.0  # grows with the victim
+    assert env._kill_reward(events)[0, 0].item() == pytest.approx(-friendly_cost)
+    best_possible_meal = 1000.0 * 0.5 * REWARD.corpse_food_per_score * REWARD.pack_kill_multiplier
+    assert friendly_cost > best_possible_meal
     assert REWARD.friendly_fire_penalty > REWARD.death_base
     assert env._friendly_kills_by_learners(events).item() == 1
 
@@ -245,3 +248,41 @@ def test_corpse_food_pays_more_with_the_pack_close():
     base = REWARD.corpse_food_per_score * 1000.0
     assert gained[0].item() == pytest.approx(base * REWARD.pack_kill_multiplier)
     assert gained[2].item() == pytest.approx(base * REWARD.lone_kill_multiplier)
+
+
+
+def test_eating_a_teammate_killed_by_a_teammate_costs_instead_of_paying():
+    env = team_env()  # teams: slots 0+1, slots 2+3
+    for slot, xy in ((0, (0.0, 0.0)), (1, (500.0, 0.0)), (2, (0.0, 3000.0)), (3, (0.0, -3000.0))):
+        place_snake(env.arena, 0, slot, xy, heading=0.0)
+    murder = quiet_events(env)
+    kill(murder, killer=0, victim=1)  # slot 0 kills its teammate
+    env._reward(murder)
+
+    meal = quiet_events(env)
+    meal.corpse_eaten[0, 0] = meal.corpse_eaten[0, 2] = 500.0
+    meal.corpse_eaten_from = torch.zeros(1, 5, 5)
+    meal.corpse_eaten_from[0, 0, 1] = 500.0  # slot 0 eats its murdered teammate
+    meal.corpse_eaten_from[0, 2, 1] = 500.0  # an enemy eats it: fine for them
+    gained = env._reward(meal)[0] - env._reward(quiet_events(env))[0]
+    assert gained[0].item() == pytest.approx(-REWARD.murdered_teammate_food_cost * 500.0)
+    assert gained[2].item() > 0.0
+
+
+def test_corpse_food_remembers_whose_it_was():
+    from slither_gym.sim import Arena
+
+    arena = Arena(small_arena_config(num_worlds=1, snakes_per_world=3))
+    arena.reset()
+    died = torch.zeros_like(arena.alive)
+    died[0, 1] = True
+    body_xy, body_valid = arena.body_points()
+    arena._turn_into_food(died, body_xy, body_valid)
+    pellet = int((arena.food_alive & arena.food_from_corpse)[0].nonzero()[0])
+    assert arena.food_owner[0, pellet].item() == 1
+    arena.head_xy[0, 0] = arena.food_xy[0, pellet]
+    arena.corpse_eaten = torch.zeros_like(arena.score)
+    arena.corpse_eaten_from = torch.zeros(1, 3, 3)
+    arena._eat_food()
+    assert arena.corpse_eaten_from[0, 0, 1].item() == pytest.approx(arena.corpse_eaten[0, 0].item())
+    assert arena.corpse_eaten_from[0, 0, 1].item() > 0

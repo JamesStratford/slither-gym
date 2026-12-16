@@ -170,6 +170,8 @@ class SelfPlayArena:
                                      or (config.reward.cohesion_reward and arena_config.team_size > 1))
         self.trap_tally = torch.zeros(3, device=self.device)  # learner-decisions: all, trapped, trapping
         self.friendly_kills = torch.zeros((), device=self.device)  # teammates killed by learners
+        self.murdered = torch.zeros(arena_config.num_worlds, arena_config.snakes_per_world, dtype=torch.bool,
+                                    device=self.device)  # each slot's last death was by a teammate
         self.giant_kills = torch.zeros((), device=self.device)  # snakes 5x their size killed by learners
         self.plays_in_teams = arena_config.team_size > 1
         self.team_tally = torch.zeros(3, device=self.device)  # teamed learner-decisions, distance sum, within
@@ -342,11 +344,22 @@ class SelfPlayArena:
             torch.log(final_score.clamp_min(1.0)) - torch.log((final_score - events.score_gain).clamp_min(1.0))
         )
         reward += self._kill_reward(events)
-        reward += config.corpse_food_per_score * events.corpse_eaten * self._pack_factor()
+        self.murdered = torch.where(events.died, self._friendly(events), self.murdered)
+        pack = self._pack_factor()
+        tainted = self._murdered_teammate_food(events)
+        reward += config.corpse_food_per_score * (events.corpse_eaten - tainted) * pack
+        reward -= config.murdered_teammate_food_cost * tainted
         reward += config.alive_bonus * ~events.died
         reward -= config.isolation_cost * self._isolated()
         death_penalty = config.death_base + config.death_per_log_score * self._log_size(events.score_at_death)
         return reward - death_penalty * events.died
+
+    def _murdered_teammate_food(self, events: DecisionEvents) -> torch.Tensor:
+        """(B, S) corpse food each snake ate from teammates whose last death was at a teammate's hands."""
+        if events.corpse_eaten_from is None:
+            return torch.zeros_like(events.corpse_eaten)
+        tainted_source = self._teammates() & self.murdered[:, None, :]
+        return (events.corpse_eaten_from * tainted_source).sum(-1)
 
     def _pack_factor(self) -> torch.Tensor:
         """(B, S) how much each snake's kills and corpse food are worth: more with a teammate close,
@@ -408,9 +421,9 @@ class SelfPlayArena:
         teammates = self._teammates().float()
         assisted = torch.einsum("bmk,bk->bm", near, earned)  # kills by teammates this snake was near
         distant = torch.einsum("bmk,bk->bm", teammates - near, earned)
-        friendly_kills = self._credit_to_killers(events, friendly.float())
-        return (earned + config.team_kill_share * assisted + config.distant_team_kill_share * distant
-                - config.friendly_fire_penalty * friendly_kills)
+        friendly_cost = config.friendly_fire_penalty + config.friendly_fire_per_score * events.score_at_death
+        friendly_kills = self._credit_to_killers(events, friendly * friendly_cost)
+        return earned + config.team_kill_share * assisted + config.distant_team_kill_share * distant - friendly_kills
 
     def _teammates(self) -> torch.Tensor:
         """(B, S, S) whether two different slots are on the same team."""

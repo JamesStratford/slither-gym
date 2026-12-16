@@ -182,7 +182,14 @@ class RewardConfig:
     regroup_reward: float = 0.5
     regroup_range: float = 20000.0
     regroup_scale: float = 500.0
-    friendly_fire_penalty: float = 2.0  # for killing a teammate: more than dying costs
+    # Killing a teammate costs `friendly_fire_penalty` plus `friendly_fire_per_score` per point
+    # of its score, always more than its corpse could pay back (at most about 0.0045 per point).
+    friendly_fire_penalty: float = 2.0
+    friendly_fire_per_score: float = 0.005
+    # Eating food from a teammate killed by a teammate costs this per point instead of paying the
+    # corpse reward, so a team gets nothing out of killing its own. Food from a teammate that
+    # an enemy killed still pays: eating it keeps it from the enemy.
+    murdered_teammate_food_cost: float = 0.004
     # What makes a pack worth being, rather than shaping that only guides towards it. A kill
     # by a snake with a living teammate pays `pack_kill_multiplier` times as much with one
     # within `pack_radius`, and `lone_kill_multiplier` times without; solo worlds are unchanged.

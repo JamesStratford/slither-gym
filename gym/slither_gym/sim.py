@@ -54,6 +54,8 @@ class DecisionEvents:
     corpse_eaten: torch.Tensor  # (B, S) value of dead snakes' food eaten, a subset of score_gain
     score_at_death: torch.Tensor  # (B, S), 0 where the snake didn't die
     killed_by: torch.Tensor  # (B, S) long: killer slot, BORDER, or NOT_KILLED
+    # (B, S, S) value of dead snakes' food eaten, by eater and by the snake it came from
+    corpse_eaten_from: torch.Tensor | None = None
 
 
 class Arena:
@@ -89,7 +91,9 @@ class Arena:
         self.food_alive = zeros(worlds, food_slots, dtype=torch.bool)
         self.food_lifetime = zeros(worlds, food_slots)
         self.food_from_corpse = zeros(worlds, food_slots, dtype=torch.bool)
+        self.food_owner = torch.full((worlds, food_slots), -1, dtype=torch.long, device=self.device)  # corpse's slot
         self.corpse_eaten = zeros(worlds, snakes)
+        self.corpse_eaten_from = zeros(worlds, snakes, snakes)
         self.dynamic_food_cursor = zeros(worlds, dtype=torch.long)
 
         self.arena_radius = zeros(worlds)
@@ -147,6 +151,7 @@ class Arena:
         self.alive.zero_()
         self.food_alive.zero_()
         self.food_from_corpse.zero_()
+        self.food_owner.fill_(-1)
         self.dynamic_food_cursor.zero_()
         natural_slots = torch.zeros_like(self.food_alive)
         natural_slots[:, : self.config.natural_food_slots] = True
@@ -251,6 +256,7 @@ class Arena:
             score_at_death=torch.zeros_like(self.score), killed_by=torch.full_like(self.newest_point, NOT_KILLED),
         )
         self.corpse_eaten = torch.zeros_like(self.score)
+        self.corpse_eaten_from = torch.zeros_like(self.corpse_eaten_from)
         for _ in range(self.config.substeps_per_decision):
             died, killer, score_now = self._substep(boost)
             events.score_at_death = torch.where(died, score_now, events.score_at_death)
@@ -262,6 +268,7 @@ class Arena:
         final_score = torch.where(events.died, events.score_at_death, self.score)
         events.score_gain = final_score - score_before
         events.corpse_eaten = self.corpse_eaten
+        events.corpse_eaten_from = self.corpse_eaten_from
         return events
 
     def _substep_eager(self, boost_request: torch.Tensor):
@@ -357,6 +364,12 @@ class Arena:
         from_corpse = torch.zeros_like(self.score).scatter_add(1, eater, self.food_value * (eaten & self.food_from_corpse))
         self.score = self.score + gained
         self.corpse_eaten = self.corpse_eaten + from_corpse
+        snakes = self.num_snakes
+        pair = eater * snakes + self.food_owner.clamp_min(0)
+        eaten_by_owner = torch.zeros(self.num_worlds, snakes * snakes, device=self.device).scatter_add(
+            1, pair, self.food_value * (eaten & self.food_from_corpse)
+        )
+        self.corpse_eaten_from = self.corpse_eaten_from + eaten_by_owner.view(self.num_worlds, snakes, snakes)
         self.food_alive = self.food_alive & ~eaten
 
     def _detect_collisions(self, body_xy: torch.Tensor, body_valid: torch.Tensor):
@@ -394,6 +407,9 @@ class Arena:
         )
         self.food_from_corpse = self.food_from_corpse.scatter(1, slot, dropping_flat)
         self.food_from_corpse[:, self.trash_slot] = False
+        owner = self._snake_ids.repeat_interleave(dropping.shape[-1]).expand(worlds, -1)
+        self.food_owner = self.food_owner.scatter(1, slot, owner)
+        self.food_owner[:, self.trash_slot] = -1
 
     def _spawn_dynamic_food(self, xy: torch.Tensor, value: torch.Tensor, mask: torch.Tensor) -> torch.Tensor:
         """Write masked items (B, K) into each world's dynamic food ring buffer; return their slots."""
@@ -407,6 +423,7 @@ class Arena:
         lifetime = torch.full_like(value, self.config.dynamic_food_lifetime_s)
         self.food_lifetime = self.food_lifetime.scatter(1, slot, lifetime)
         self.food_from_corpse = self.food_from_corpse.scatter(1, slot, torch.zeros_like(mask))
+        self.food_owner = self.food_owner.scatter(1, slot, torch.full_like(slot, -1))
         self.food_alive[:, self.trash_slot] = False
         self.dynamic_food_cursor = torch.remainder(self.dynamic_food_cursor + mask.sum(dim=1), dynamic)
         return slot
